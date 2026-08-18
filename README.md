@@ -1,6 +1,6 @@
 # CloudPress Skills
 
-Agent Skills published by [CloudPress](https://my.cloudpress.com) for building
+Agent Skills published by [CloudPress](https://cloudpress.com) for building
 integrations against the CloudPress managed WordPress hosting platform.
 
 This repository currently ships one skill, **`cloudpress-api`** — a complete
@@ -94,4 +94,4 @@ before redistributing or building on this repository.
 ## About CloudPress
 
 CloudPress is managed WordPress hosting with a full REST API. Learn more at
-[my.cloudpress.com](https://my.cloudpress.com).
+[cloudpress.com](https://cloudpress.com).
