@@ -1,0 +1,178 @@
+# Release — publishes @cloud-press/skills to npm and attaches the skill zip to a
+# GitHub Release. Triggered by pushing a `v*` tag (e.g. `v2026.8.0`).
+#
+# Before tagging, CHANGELOG.md must already carry a section for the version
+# being released. `scripts/release-metadata.mjs` enforces that and extracts the
+# section as the GitHub Release body, so the release notes and the changelog can
+# never disagree. It also enforces that the version is valid CalVer and that
+# package.json and .claude-plugin/plugin.json both agree with the tag.
+#
+# ONE-TIME MANUAL BOOTSTRAP — required before this workflow can publish at all:
+#
+#   1. Publish the first version by hand from a clean checkout:
+#        node scripts/release-metadata.mjs --tag v<version>
+#        npm publish
+#      (`prepublishOnly` runs scripts/check-publishable.mjs as the leak gate.)
+#      Run release-metadata.mjs explicitly here: `prepublishOnly` is the leak
+#      gate only, and this manual path has no CI job validating the changelog
+#      and the two manifests in front of it.
+#      This step cannot be skipped: npm trusted publishing is configured on a
+#      *package's* settings page, so the package must already exist on the
+#      registry before a trusted publisher can be attached to it.
+#
+#      Do NOT pass `--ignore-scripts` to that manual publish. It suppresses
+#      `prepublishOnly`, and this is the one publish path with no separate CI
+#      gate in front of it — the leak check would be silently skipped.
+#
+#   2. On npmjs.com, open @cloud-press/skills -> Settings -> Trusted Publisher
+#      and add a GitHub Actions publisher:
+#        Organization / repository: cloud-press/skills
+#        Workflow filename:         release.yml
+#
+#   3. From then on, pushing a `v*` tag publishes automatically via OIDC — no
+#      NPM_TOKEN secret is needed or stored.
+#
+# Why `npm install -g npm@latest`: OIDC trusted publishing requires npm CLI
+# >= 11.5.1, and actions/setup-node ships an older npm with Node 18/20/22.
+#
+# Job ordering: `guard` runs the leak gate and the version checks once, and BOTH
+# `release` and `publish` depend on it — the GitHub Release ships the same skill
+# content as the npm tarball, so it needs the same gate. `release` and `publish`
+# do not depend on each other: a failed npm publish must not take down the zip
+# asset that claude.ai / Claude Desktop users rely on, and vice versa.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  id-token: write
+  contents: write
+
+jobs:
+  # Runs before anything is published anywhere. The zip attached to a GitHub
+  # Release contains the same skills/cloudpress-api/ tree as the npm tarball, so
+  # gating only the npm job would leave a second, ungated path to publishing
+  # private content — one that runs precisely when the gate has already said no.
+  guard:
+    name: Leak gate and release metadata
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate tag, manifests, and changelog
+        run: node scripts/release-metadata.mjs --tag "$GITHUB_REF_NAME"
+
+      - name: Check publishable
+        run: node scripts/check-publishable.mjs
+
+  release:
+    name: Build zip and publish GitHub Release
+    needs: guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Re-derived here rather than passed from `guard` as an artifact: the two
+      # jobs read the same tag from the same checkout, so an artifact would add
+      # plumbing without adding a guarantee. `guard` has already failed the run
+      # if the changelog section is missing.
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          node scripts/release-metadata.mjs \
+            --tag "$GITHUB_REF_NAME" \
+            --notes-output dist/release-notes.md
+          # printf, not a heredoc: a heredoc body must be indented to stay
+          # inside this YAML block scalar, and `<<-` strips only tabs, so the
+          # indentation would survive into the notes and render the footer as a
+          # code block. A flush-left body instead ends the scalar and makes the
+          # workflow an invalid multi-document YAML file.
+          {
+            printf '\n---\n\n'
+            printf 'Install for Claude Code with `/plugin marketplace add cloud-press/skills`,\n'
+            printf 'or for Cursor, Codex, opencode and other agents with `npx @cloud-press/skills`.\n'
+            printf 'The attached zip is for uploading the skill to claude.ai or Claude Desktop.\n'
+          } >> dist/release-notes.md
+
+      - name: Build the skill zip
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Archive root is `cloudpress-api/` so the zip can be uploaded to
+          # claude.ai / Claude Desktop as a skill without restructuring.
+          (cd skills && zip -r -q "../dist/cloudpress-api-${GITHUB_REF_NAME}.zip" cloudpress-api)
+          unzip -l "dist/cloudpress-api-${GITHUB_REF_NAME}.zip"
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset="dist/cloudpress-api-${GITHUB_REF_NAME}.zip"
+          # Idempotent: re-running the workflow for an existing tag (e.g. after
+          # fixing a failed publish) must not hard-fail on "release already
+          # exists". Create it if absent, otherwise refresh the notes and replace
+          # the asset in place — a re-run after a changelog fix must update the
+          # body, not leave the first attempt's text behind.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --notes-file dist/release-notes.md
+            gh release upload "$GITHUB_REF_NAME" "$asset" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file dist/release-notes.md \
+              "$asset"
+          fi
+
+  publish:
+    name: Publish to npm
+    needs: guard
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Upgrade npm for OIDC trusted publishing
+        run: npm install -g npm@latest
+
+      - name: Validate tag, manifests, and changelog
+        run: node scripts/release-metadata.mjs --tag "$GITHUB_REF_NAME"
+
+      - name: Check publishable
+        run: node scripts/check-publishable.mjs
+
+      - name: Publish
+        run: npm publish

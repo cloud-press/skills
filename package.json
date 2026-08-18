@@ -1,0 +1,45 @@
+{
+  "name": "@cloud-press/skills",
+  "version": "2026.8.0",
+  "description": "CloudPress API reference skill for Claude Code, Cursor, Codex, opencode, and other AGENTS.md-based coding agents.",
+  "keywords": [
+    "cloudpress",
+    "agent-skill",
+    "claude-code",
+    "agents-md",
+    "wordpress-hosting",
+    "api-reference"
+  ],
+  "homepage": "https://github.com/cloud-press/skills#readme",
+  "bugs": {
+    "url": "https://github.com/cloud-press/skills/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cloud-press/skills.git"
+  },
+  "license": "MIT",
+  "author": "CloudPress",
+  "type": "module",
+  "bin": {
+    "cloud-press-skills": "bin/install.mjs"
+  },
+  "files": [
+    "bin/",
+    "skills/",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "LICENSE",
+    "TRADEMARKS.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "prepublishOnly": "node scripts/check-publishable.mjs"
+  }
+}
