@@ -106,17 +106,31 @@ function extractJson(stdout) {
 }
 
 function filesFromJson(parsed) {
-  const records = Array.isArray(parsed) ? parsed : [parsed];
   const paths = [];
-  for (const record of records) {
-    if (!record || typeof record !== 'object') continue;
-    const files = record.files;
-    if (!Array.isArray(files)) continue;
-    for (const f of files) {
-      if (typeof f === 'string') paths.push(f);
-      else if (f && typeof f === 'object' && typeof f.path === 'string') paths.push(f.path);
+
+  // Walk for any object carrying a `files` array rather than assuming a shape.
+  // Three have shipped: an array of records, a single record, and — since npm 11
+  // — an object keyed by package name (`{"@scope/pkg": {files: [...]}}`). The
+  // keyed form is what CI installs via `npm install -g npm@latest`, so pinning a
+  // shape here means the gate fails closed on a runner while passing locally,
+  // which reads as a leak-gate refusal rather than a parser problem.
+  const visit = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 4) return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1);
+      return;
     }
-  }
+    if (Array.isArray(node.files)) {
+      for (const f of node.files) {
+        if (typeof f === 'string') paths.push(f);
+        else if (f && typeof f === 'object' && typeof f.path === 'string') paths.push(f.path);
+      }
+      return;
+    }
+    for (const value of Object.values(node)) visit(value, depth + 1);
+  };
+
+  visit(parsed, 0);
   return paths;
 }
 
