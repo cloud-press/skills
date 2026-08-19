@@ -71,10 +71,16 @@ GET /.well-known/oauth-protected-resource/mcp     # canonical (advertised in the
 {
   "resource": "https://<host>/mcp",
   "authorization_servers": ["https://<host>"],
-  "scopes_supported": ["sites:read","sites:write","domains:read","domains:write","dns:read","dns:write","billing:read"],
+  "scopes_supported": ["sites:read","sites:write","domains:read","domains:write","dns:read","dns:write","mailspace:read","mailspace:write","billing:read","cpanel:read"],
   "bearer_methods_supported": ["header"]
 }
 ```
+`scopes_supported` is rendered from the server's **whole** scope vocabulary — all ten
+scopes — not from the subset the MCP tools happen to use. Do not read it as a list of
+what `/mcp` exposes: `mailspace:*` and `cpanel:read` are advertised here but back no
+MCP tool (see "Not exposed as tools"), and `billing:write` is absent because no such
+scope exists at all.
+
 The client follows `authorization_servers` to `GET /.well-known/oauth-authorization-server` (see [OAuth 2.1](../SKILL.md#oauth-21)) to discover the authorize/token endpoints, then runs the standard PKCE flow.
 
 ### JSON-RPC methods
@@ -104,27 +110,73 @@ Every **write** tool requires an `arguments.request_id` (an idempotency key) —
 - Same `request_id` still **in flight** → success result `{"structuredContent":{"status":"processing"},"isError":false,...}`.
 - Same `request_id` with **different arguments** → `isError:true` "already used with different arguments. Use a new request_id."
 
-Keys are retained ~24h (daily cleanup). A handful of **create** tools are explicitly **non-idempotent** (`idempotentHint:false`) because the underlying POST creates a fresh record — a reclaim could duplicate it: `create_dns_zone`, `create_edge_rule`, `create_waf_custom_rule`, `create_rate_limit`, `create_access_list`, and `activate_shield`. Avoid blind retries on those; to change an existing record use the corresponding `update_*` tool (by id/Guid). Each write tool's behavior is advertised in its `tools/list` `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+Keys are retained ~24h (daily cleanup). Each write tool's behavior is advertised in its `tools/list` `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+
+**`idempotentHint:false` is the default, not a declaration.** A tool is reported as
+non-idempotent unless it *opts in* to idempotency, so the absence of the hint carries
+no meaning — what tools actually declare is `idempotent: true`. **Eight** of the 27
+write tools end up non-idempotent, either by declaring `false` outright or by never
+declaring anything:
+
+| Non-idempotent write tool | How |
+|---|---|
+| `create_edge_rule`, `create_waf_custom_rule`, `create_rate_limit`, `create_access_list`, `activate_shield` | declare `idempotent: false` |
+| `create_dns_zone`, `create_dns_record`, `restart_site` | declare nothing — they inherit the `false` default |
+
+Two of these are easy to miss: **`create_dns_record` and `restart_site` are also
+non-idempotent**, and `restart_site` is not a create at all. Avoid blind retries on
+any of the eight; to change an existing record use the corresponding `update_*` tool
+(by id/Guid). Note that the idempotency machinery above still dedupes a replay of the
+*same* `request_id` on these tools — the hint describes what happens when you retry
+with a **new** one.
 
 ### Tool result shape
 
-A successful `tools/call` returns both a text block and structured data (identical payload, rendered from the same `/api` templates so shapes match the REST responses exactly):
+A successful `tools/call` returns both a text block and structured data — the same payload in both:
 ```json
 { "content": [ { "type": "text", "text": "<JSON string>" } ], "structuredContent": { … }, "isError": false }
 ```
+
+**Do not assume a tool's payload matches its REST counterpart.** Only **20 of the 66**
+tools render the shared `/api` templates; the other 46 build their own Hash, and those
+diverge from REST in shape. Four patterns cover the whole surface:
+
+| Pattern | Tools | Shape |
+|---|---|---|
+| **REST templates** | 20 read/create tools, mostly the sites / DNS / domains / orders / subscriptions reads (`list_sites`, `get_site`, `list_dns_zones`, `get_order`, …) | byte-identical to the REST response |
+| **Write acknowledgement** | most mutation tools — the deletes, `rename_site`, `restart_site`, `purge_cdn_cache`, `toggle_edge_rule`, `deactivate_shield`, `update_dns_record`, `update_rate_limit`, `update_waf_custom_rule`, `update_curated_access_list`, `create_access_list` | `{"status": "accepted", "<identity>": "…"}` — see below |
+| **Named-key wrapper** | `list_site_tasks`, `list_edge_rules`, `list_waf_custom_rules`, `list_waf_managed_rules`, `list_rate_limits`, `list_access_lists`, `list_curated_access_lists`, `search_domains` | a single-key object wrapping the array, **where the REST endpoint returns a bare array** |
+| **Upstream passthrough** | the live observability reads (`get_cdn_metrics`, `get_cdn_status`, `get_cdn_caching`, `get_cache_status`, `get_cdn_logs`(`_summary`), `get_origin_logs`, `get_resource_metrics`, `get_dns_metrics`, `get_shield_status`, `get_waf_config`, `get_shield_events`, `get_shield_metrics`) | the upstream vendor/service payload, forwarded largely as-is |
+
+Where a write tool returns that acknowledgement, it carries an **identity key alongside
+`status`** — `site_id`, `guid`, `record_id`, `rule_id`, `list_id`, `dns_zone_id` or
+`configuration_id`, depending on the tool. That key is what you need to address the
+record you just created or changed, and for a create it is the only place the new id is
+handed to you.
+
+**Several Shield and edge write tools are shape-conditional at runtime**, so do not
+hard-code either branch: `activate_shield`, `create_edge_rule`, `create_waf_custom_rule`,
+`create_rate_limit`, `update_shield`, `update_bot_detection` and `update_access_list`
+return the **upstream object verbatim** when the upstream supplied one, and fall back to
+the `{"status": "accepted", …}` envelope when it did not. Branch on whether `status` is
+present rather than assuming. Two further exceptions: `update_cdn_caching` returns the
+**refreshed caching config** (no `status` key at all), and `create_dns_zone` /
+`create_dns_record` render the **REST templates** like the reads.
+
 **Business failures are not JSON-RPC errors** — they come back as a normal result with `"isError": true` and a text message. Secret redaction is applied to both emits: `get_site` includes `site.ssh` **only** if the token also holds `sites:write`; `get_order` always strips `site.ssh_data`.
 
 ### Tool catalog
 
-**65 tools**, all account-scoped (operate on the authorized account). Reads are broad; writes cover DNS CRUD, site rename/restart, CDN caching + purge, edge rules, and the full Shield surface (activate/deactivate, WAF settings & managed/custom rules, rate limits, access lists, bot detection). `*` = required argument. Mutations (✎) require `request_id`. Registrar writes, order/site/cart writes, backups, SSO, and the account/user/API-key surface remain REST-only (see the end of this section).
+**66 tools**, all account-scoped (operate on the authorized account). Reads are broad; writes cover DNS CRUD, site rename/restart, CDN caching + purge, edge rules, and the full Shield surface (activate/deactivate, WAF settings & managed/custom rules, rate limits, access lists, bot detection). `*` = required argument. Mutations (✎) require `request_id`. Registrar writes, order/site/cart writes, backups, SSO, and the account/user/API-key surface remain REST-only (see the end of this section).
 
 **Sites** (`sites:read` / `sites:write`)
 | Tool | Scope | Args | Notes |
 |---|---|---|---|
-| `list_sites` | `sites:read` | — | active sites |
-| `get_site` | `sites:read` | `id*` | SSH creds only if token also has `sites:write` |
+| `list_sites` | `sites:read` | — | active **and pending-delete** sites — a site scheduled for deletion is still listed. Filter on the site's own state if you only want live ones |
+| `get_site` | `sites:read` | `id*` | same scope as `list_sites` — resolves a pending-delete site too (it returns a minimal payload, powered off). SSH creds only if token also has `sites:write` |
 | `rename_site` ✎ | `sites:write` | `id*`, `name*`, `request_id*` | name-only (no plan change); returns `{status:"accepted"}` |
 | `restart_site` ✎ | `sites:write` | `id*`, `request_id*` | async container restart |
+| `list_site_tasks` | `sites:read` | `id*`, `page`, `per_page` | a site's task/activity history, newest first. **Full history, paginated** (50/page, max 100) — unlike `GET /api/sites/:id/tasks`, which returns at most the 100 most recent in one bare array, so counts and totals differ between the two. **The shape differs too**: this tool returns `{"tasks": [ … ]}`, an object wrapping the array, where the REST endpoint returns the bare array — so the tasks are one level deeper than a REST-shaped parser expects. Same `labels` redaction and `performed_by` masking as REST |
 
 **DNS** (`dns:read` / `dns:write`)
 | Tool | Scope | Args |
@@ -161,7 +213,7 @@ All registrar **writes** (register/transfer, contact CRUD, hosts) are intentiona
 | `get_cdn_status` | `sites:read` | `id*` | pull-zone status overview |
 | `get_cdn_caching` | `sites:read` | `id*` | caching settings (smart cache, expirations, vary toggles, stale-while-*) |
 | `get_cache_status` | `sites:read` | `id*` | cache-layer status (redis/nginx/bunny) |
-| `get_cdn_metrics` | `sites:read` | `id*`, `period`/`period_start`, `step` | read despite REST POST |
+| `get_cdn_metrics` | `sites:read` | `id*`, `period`/`period_start`, `step` | read despite REST POST. **Given neither `period` nor `period_start` it defaults to the 24h preset**, where the REST endpoint `422`s — a deliberate divergence, so a bare call returns data instead of an error. Pass a window explicitly if you need a specific one |
 | `get_cdn_logs` | `sites:read` | `id*`, + CDN log filters (`from/to/period/status/cache_status/country/url_contains/limit/offset/order`) | window ≤ 3 days |
 | `get_cdn_logs_summary` | `sites:read` | same filters | aggregated |
 | `get_origin_logs` | `sites:read` | `id*`, `date` (MM-DD-YYYY) | |
@@ -178,7 +230,7 @@ All registrar **writes** (register/transfer, contact CRUD, hosts) are intentiona
 | `delete_edge_rule` ✎ | `sites:write` + destroy role | `id*`, `guid*`, `request_id*` | |
 | `toggle_edge_rule` ✎ | `sites:write` | `id*`, `guid*`, `enabled*`, `request_id*` | enable/disable |
 
-**Shield** (site-scoped). Reads `sites:read`; writes `sites:write`. Plan-gated (`shield_not_in_plan`); reads/writes need a provisioned shield zone (`shield_not_active`).
+**Shield** (site-scoped). Reads `sites:read`; writes `sites:write`. Most tools here are plan-gated (`shield_not_in_plan`) — the gate is per-tool, so check the row rather than assuming it applies uniformly. Reads/writes need a provisioned shield zone (`shield_not_active`).
 | Tool | Scope | Args | Notes |
 |---|---|---|---|
 | `get_shield_status` | `sites:read` | `id*` | config summary (no engine-config) |
@@ -190,17 +242,17 @@ All registrar **writes** (register/transfer, contact CRUD, hosts) are intentiona
 | `list_curated_access_lists` | `sites:read` | `id*` | curated Bunny threat lists (no REST equivalent) |
 | `get_shield_events` | `sites:read` | `id*`, `date`, `continue` | event log |
 | `get_shield_metrics` | `sites:read` | `id*`, `view` (`individual`/`overview`) | Shield stats series |
-| `activate_shield` ✎ | `sites:write` | `id*`, `request_id*` | **non-idempotent**; `cdn_not_active` if no pull zone |
+| `activate_shield` ✎ | `sites:write` | `id*`, `request_id*` | **non-idempotent**; **`shield_not_active`** if there is no pull zone (not `cdn_not_active` — the Shield path never emits that literal) |
 | `deactivate_shield` ✎ | `sites:write` + destroy role | `id*`, `request_id*` | soft (disables WAF + DDoS) |
 | `update_shield` ✎ | `sites:write` | `id*`, `request_id*`, + WAF / sensitivity (paranoia) / protocol / DDoS / `plan_type` / `learning_mode` / `whitelabel_response_pages` fields | **merge** (all fields optional). `waf_realtime_threat_intelligence_enabled` is premium-only (silently dropped otherwise) |
 | `update_bot_detection` ✎ | `sites:write` | `id*`, `request_id*`, + `execution_mode` / sensitivity / fingerprint fields | **premium-only** (`shield_not_premium`); merge |
 | `create_waf_custom_rule` ✎ | `sites:write` | `id*`, `request_id*`, `rule_name*`, `action_type*`, `variable_type*`, `operator_type*`, `severity_type*`, `value*`, + `variable_subselector`, `rule_description` | **premium-only**, **non-idempotent** |
-| `update_waf_custom_rule` ✎ | `sites:write` | `id*`, `rule_id*`, `request_id*`, + the same rule fields | **full replace**; not premium-gated |
+| `update_waf_custom_rule` ✎ | `sites:write` | `id*`, `rule_id*`, `request_id*`, `rule_name*`, `action_type*`, `variable_type*`, `operator_type*`, `severity_type*`, `value*`, + `variable_subselector`, `rule_description` | **full replace** — the schema **requires** the whole rule field set, not just the ids. Sending only `id`/`rule_id`/`request_id` is rejected by schema validation before the call runs; read the current rule with `list_waf_custom_rules` and resubmit every field. Not premium-gated |
 | `delete_waf_custom_rule` ✎ | `sites:write` + destroy role | `id*`, `rule_id*`, `request_id*` | not premium-gated |
 | `create_rate_limit` ✎ | `sites:write` | `id*`, `request_id*`, `rule_name*`, `action_type*`, `match_variable*`, `operator_type*`, `severity_type*`, `value*`, `request_count*`, `timeframe*`, + `block_time`, `counter_key_type`, `rule_description` | **non-idempotent**. `rule_name`/`rule_description`: letters, numbers, spaces only |
-| `update_rate_limit` ✎ | `sites:write` | `id*`, `rule_id*`, `request_id*`, + the same fields | **full replace** |
+| `update_rate_limit` ✎ | `sites:write` | `id*`, `rule_id*`, `request_id*`, `rule_name*`, `action_type*`, `match_variable*`, `operator_type*`, `severity_type*`, `value*`, `request_count*`, `timeframe*`, + `block_time`, `counter_key_type`, `rule_description` | **full replace** — the schema **requires** the whole rule field set, not just the ids. A partial call is rejected by schema validation before it runs; read the current rule with `list_rate_limits` and resubmit every field |
 | `delete_rate_limit` ✎ | `sites:write` + destroy role | `id*`, `rule_id*`, `request_id*` | |
-| `create_access_list` ✎ | `sites:write` | `id*`, `request_id*`, `name*`, `type*`, `content*`, + `description`, `checksum`, `action` (`allow`/`block`) | **non-idempotent**; also sets the list action (warn-and-continue) |
+| `create_access_list` ✎ | `sites:write` | `id*`, `request_id*`, `name*`, `type*`, `content*`, + `description`, `checksum`, `action` (`allow`/`block`) | **non-idempotent**; also sets the list action (warn-and-continue). **Partial success is reported, not raised**: the list is created and the response still says `"status": "accepted"`, but carries `"action_set": false` plus a `configure_warning` string when the action could not be applied. Check `action_set` whenever you pass `action` — otherwise a list silently exists with the wrong action |
 | `update_access_list` ✎ | `sites:write` | `id*`, `list_id*`, `request_id*`, + `name`, `content`, `checksum`, `action` | content full-replace |
 | `delete_access_list` ✎ | `sites:write` + destroy role | `id*`, `list_id*`, `request_id*` | |
 | `update_curated_access_list` ✎ | `sites:write` | `id*`, `configuration_id*`, `request_id*`, + `is_enabled`, `action` (int) | curated list enable/action (no REST equivalent; sellable plans only) |
@@ -213,4 +265,12 @@ All registrar **writes** (register/transfer, contact CRUD, hosts) are intentiona
 | `list_subscriptions` | `page`, `per_page` |
 | `get_subscription` | `id*` |
 
-**Not exposed as tools** (use the REST API, with a session/API-key credential where OAuth-blocked): site create/delete/resize, backups & restores, SSO, users/roles/accounts/API-keys, carts & order/domain-order writes, registrar/contact/host writes, site-domain & certificate writes, tasks, and all billing **writes** (there is no `billing:write` scope).
+**Not exposed as tools** (use the REST API, with a session/API-key credential where OAuth-blocked): site create/delete/resize, backups & restores (incl. exports), SSO, users/roles/accounts/API-keys, carts & order/domain-order writes, registrar/contact/host writes, site-domain & certificate writes, the global `/api/tasks` endpoints and task webhooks (only the per-site task history is a tool — see `list_site_tasks`), the whole cPanel-hosting and Mailspace surface, and all billing **writes** (there is no `billing:write` scope).
+
+Also REST-only, and easy to assume otherwise because a neighbouring read *is* a tool:
+
+- **Site cache writes** — updating, clearing and purging the site's own cache layers. `get_cache_status` reads them, but nothing writes them; `purge_cdn_cache` is the CDN pull-zone purge, a different thing on a different layer.
+- **Site variants** — listing and changing a site's variant (PHP version and the like). Neither the read nor the write is a tool.
+- **Domain-registration processes** — listing, showing, resending and cancelling registrar processes, even though the rest of the domain read surface is exposed.
+- **`GET /api/about`** — the token/workspace introspection endpoint.
+- **The CDN-cache webhook** endpoint (distinct from the task webhooks named above).

@@ -57,7 +57,11 @@ The CloudPress REST API, end to end:
 - **Sites** — provisioning, resize, restart, SSH credentials, deletion
 - **Orders and carts** — the off-session cart and billing flow
 - **Domains and DNS** — availability checks, zones, records, DNSSEC
-- **Backups and restores** — per-volume backup management
+- **Backups, exports, and restores** — per-volume backup management and
+  downloadable archive exports
+- **cPanel hosting** — accounts, packages and resizes, domains, passwords, and
+  control-panel sessions
+- **Mailspace** — mail hosting purchase, resize, and domain verification
 - **CDN, cache, edge rules, and logs** — pull-zone config and cache layers
 - **Shield** — WAF rules, bot detection, rate limits, access lists, events
 - **Metrics** — bandwidth, cache, Shield, and resource utilization
