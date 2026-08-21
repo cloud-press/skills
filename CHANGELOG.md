@@ -47,13 +47,18 @@ shipped in 2026.8.0.
     `download` route, which returns raw `message/rfc822` rather than JSON.
   - `reference/endpoints-mail-routing.md` — aliases (keyed by **address**), groups and
     mailing lists (keyed by the mail server's principal id), masked emails, and the
-    delivery-logs endpoint. The logs endpoint returns `incoming`, `outgoing`, `queue` and
+    delivery-logs endpoint. `GET /groups` has **two** `503`s and the code says which read
+    failed: `groups_unavailable` for the group list, `group_members_unavailable` for the
+    member tally alone. The `q` filter matches the address and the **description** on both
+    groups and mailing lists — the same two fields, with the same predicate. The logs endpoint returns `incoming`, `outgoing`, `queue` and
     `issues` under **separate** keys because they have different upstream availability —
     documented so that "trace data not licensed" stays distinguishable from "no mail
     problems".
   - `reference/endpoints-mailspace.md` — mail domains and their required DNS records,
     both ownership-verification surfaces (the primary domain's runs *before*
-    provisioning), and the permanent purge. DNS record **values are returned live in the
+    provisioning), and the permanent purge. `PATCH .../domains/:name` treats
+    `description` as **three-way**: omit the key to leave it untouched, send `""` to clear
+    it, send a value to set it. DNS record **values are returned live in the
     response** and the file says to publish them verbatim rather than hardcoding them.
 - **Transactional site email** (`reference/endpoints-sites.md`) — overview, sender
   settings, suspension, sender-DNS check, send logs, and mail metrics at
@@ -83,15 +88,42 @@ shipped in 2026.8.0.
   and refuses reads too despite a message saying "cannot be modified". Two deliberate
   exceptions: purge does not apply `pending_delete` (soft-deleted is its precondition) and
   primary-domain verification does not apply `not_provisioned`.
+- **The mailspace read-failure convention, documented as a cross-cutting rule.** Every
+  index inside a mailspace reads the mail server live, and a read that could not be
+  *performed* answers **`503` under a per-resource code** — `mailboxes_unavailable`,
+  `domains_unavailable`, `aliases_unavailable`, `groups_unavailable`,
+  `mailing_lists_unavailable`, `archived_items_unavailable`,
+  `purged_mailboxes_unavailable` — rather than a `200` carrying an empty collection. The
+  consequence is the reason it is in `SKILL.md` rather than only per endpoint: **an empty
+  array on those endpoints means the mail server was asked**, so a client may reconcile its
+  own state against it. It is honesty about the read, not completeness — the 500-row caps
+  still truncate silently, and `purged_mailboxes` applies its cap server-wide before tenant
+  filtering, so an empty list there is still not proof the mail is gone. The exceptions are
+  enumerated rather than left to inference — mail rules answer
+  `422 mail_rules_unavailable`, and the app-password list, masked emails, delivery logs and
+  the by-id group / mailing-list lookups are still tolerant.
+- **`503` on a mailspace *write* answers one of two opposite questions**, and the skill
+  now says which per code. `restore_unavailable` (purged-mailbox restore) and
+  `archived_item_lookup_unavailable` mean **nothing was attempted**. `restore_unconfirmed`
+  and `delete_unconfirmed` (archived mail) and `aliases_unavailable` on an alias write
+  mean the request went out and its **fate is unknown** — re-read before retrying, and
+  especially so for `delete_unconfirmed`, where the erase is irreversible.
+  `delete_unavailable` on mailbox force-delete is a third case: the mailbox is gone and
+  what could not be established is whether its mail is still recoverable. A `422` is the
+  only answer that means the mail server replied and refused.
 - **New codes and async shapes on the mail surface:** `400 invalid_days` (a non-numeric
   `days` on mail metrics), `409 already_provisioned` (a verification retry on a mailspace
-  already set up), `503 delete_unavailable` / `restore_unavailable` (a mail-server read
-  that could not be *performed*, as distinct from a refusal — nothing was decided and a
-  retry is worth making), and two `202` shapes: the primary-domain verification returns
-  the verification block (poll the same path until `state` is `"provisioned"`), and the
-  site mail DNS check returns `{"status":"queued"}` with nothing to poll. Also:
-  `X-Auth-Account` is **not** required on the nested mailspace routes even though
-  `POST /api/mailspace` requires it.
+  already set up), `409 not_recoverable` covering the terminal "the mail server has
+  already erased this account" branch of a purged-mailbox restore (so `422 restore_failed`
+  means only that the server refused, and is retryable), `503`
+  `archived_item_lookup_unavailable`, `restore_unconfirmed` and `delete_unconfirmed` on
+  the archived-mail by-id routes, and two `202` shapes: the primary-domain verification
+  returns the verification block (poll the same path until `state` is `"provisioned"`),
+  and the site mail DNS check returns `{"status":"queued"}` with nothing to poll. Also:
+  `download_unavailable` on an archived-mail download carries **two statuses** — `404`
+  when the mail server answered that the message is gone (terminal), `503` for any other
+  read failure (retriable) — and `X-Auth-Account` is **not** required on the nested
+  mailspace routes even though `POST /api/mailspace` requires it.
 - **`list_site_tasks` MCP tool** (66 tools total), with the pagination difference
   from its REST counterpart called out.
 - **cPanel billing webhooks** (`reference/webhooks.md`). A third outbound payload

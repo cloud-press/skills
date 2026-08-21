@@ -184,11 +184,18 @@ when the domain is parked):
 | `last_checked_at` | String (ISO 8601) / null | Last verification attempt; **`null`** until one runs. |
 | `created_at` / `updated_at` | String (ISO 8601) | |
 
-**A mail-server read failure is a `200` with an empty `domains` array, not a 503.** The
-live domain list degrades to `[]` rather than erroring, so the primary domain silently
-vanishes from `domains` while `primary_domain` (local state) still names it. Treat
-`primary_domain` missing from `domains` as "the live read failed", not as "the primary
-was removed" — the primary cannot be removed.
+**A mail-server read failure is a `503` `domains_unavailable`, not an empty `domains`
+array.** The live read is strict, so `domains` is authoritative: a client may reconcile
+its own state against it. The empty-array version of this failure was particularly hard to
+spot, because `primary_domain` comes from local state and stayed populated — an outage
+looked exactly like a mailspace serving nothing.
+
+`domains_unavailable` covers that one read and only it; a failure in the `q` filter, the
+`dns_state` lookup or the response template is a `500`. Note the whole response is the
+error envelope, so `pending_domains` and `primary_domain` are not returned alongside it
+even though both are local and still knowable.
+
+Endpoint-specific codes: **503** `domains_unavailable`.
 
 #### GET /api/mailspace/:mailspace_id/domains/:name — show one domain
 
@@ -255,10 +262,18 @@ request.
 
 | Param | Type | Required | Notes |
 |-------|------|----------|-------|
-| `description` | String | No | **Omitting it clears the description**, it does not preserve the current value. A blank is sent upstream as a null, not as an empty string, so the field reads back as `null` rather than `""`. Always send the full intended value. |
+| `description` | String | No | **Three-way, and the three cases are distinct on the wire.** Omit the key → the description is left exactly as it is, and nothing about the field is sent to the mail server. Send `""` → the description is **cleared**, and reads back as `null` rather than `""` (the mail server rejects an empty string for the field, so a null is sent). Send a value → set to that value. |
 
 Only a **served** domain can be patched. Returns **`200`** with the served-domain shape.
 The name cannot be changed here; there is no rename.
+
+**The `200` body is not always read back from the mail server**, and it is still
+trustworthy when it is not. The post-write read can fail even though the write succeeded,
+so the response falls back to what is known to be true: the description you just sent, or
+the pre-write description when you omitted the key. Every other field in the served shape
+is derived rather than read back — `state` from the name, `verified` from having reached
+this shape at all, `dns_state` from the zone lookup — so nothing here degrades to a
+placeholder.
 
 Endpoint-specific codes: **404** `unknown_domain`; **409** `domain_pending_verification`
 (the domain is parked — there is nothing on the mail server to patch); **422**

@@ -95,18 +95,23 @@ endpoints take. For `mailbox` it is **not** usable: mailbox endpoints are keyed 
 the CloudPress-side guid, not by the mail-server principal id, so a `target_id` from
 a `mailbox` row will not resolve there.
 
-**An empty or short list is not proof there are no more aliases.** The endpoint makes
-three tolerant principal reads — mailboxes, groups, mailing lists. An upstream failure
-on any one of them contributes nothing for that kind, and the endpoint still answers
-**`200`** with the remaining rows, or with `[]`. Nothing in the body says a read
-failed.
+**An empty list is authoritative.** The three principal reads behind it — mailboxes,
+groups, mailing lists — are strict and share one fate: if any of them cannot be read the
+endpoint answers **`503`** `aliases_unavailable`, never a **`200`** with the rows it did
+manage to collect. So `[]` here means the mail server was asked and this mailspace has no
+aliases.
+
+`aliases_unavailable` covers **every** failure of those reads, including the platform's
+own mail-server credential being refused — on a read there is no useful difference
+between "no answer" and "an answer about our request rather than your aliases".
 
 **Ceiling.** Each principal read is capped at 500 upstream rows. Mailboxes and groups
 come out of the **same** capped query and are separated afterwards by type, so the 500
 is shared between them: a mailspace with 500+ mailboxes can return no group aliases at
-all. Mailing lists have their own 500.
+all. Mailing lists have their own 500. **The cap is the one way this list is still
+quietly short** — truncation is silent, unlike a failed read.
 
-**Codes:** the inherited gates only.
+**Codes:** **`503`** `aliases_unavailable`.
 
 ```bash
 curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
@@ -143,13 +148,24 @@ that was established and nothing else, both values lowercased.
 ```
 
 **Codes:** **`400`** `address_blank`, **`400`** `target_blank`, **`422`**
-`invalid_alias`.
+`invalid_alias`, **`503`** `aliases_unavailable`.
 
-**`invalid_alias` is not exclusively a validation rejection.** The uniqueness check is
-a strict upstream read, so a mail-server failure during it surfaces as the same
-**`422`** `invalid_alias` with the transport error in `errors[0]`. Treat the code as
-"the alias was not created", read `errors[0]` for display only, and do not assume the
-address is genuinely taken.
+**`invalid_alias` means the mail server answered and one of the three checks genuinely
+failed.** All three are live reads, and a read that could not be made answers **`503`**
+`aliases_unavailable` instead — so this code never stands in for "we could not ask". That
+matters most on the first check: an unreachable mail server used to make the domain gate
+report *"`example.com` isn't one of this mailspace's domains. Add the domain first"*, a
+confident and actionable-looking claim about the customer's own configuration that the
+platform was in no position to make.
+
+**`errors[0]` is curated text, not upstream text.** On a refusal of the write itself the
+message is a fixed sentence rather than the mail server's own string, so there is nothing
+in it to parse. Branch on `code`; display `errors[0]` if you like.
+
+**`503` `aliases_unavailable` on this endpoint is indeterminate**, because it covers the
+write leg as well as the three pre-flight reads: the alias may have been created. The
+write is a read-modify-write of the target's whole alias set, so repeating it is safe —
+but re-read `GET .../aliases` rather than reporting failure to a human.
 
 The write is a read-modify-write of the target's full alias set, so the target keeps
 its existing aliases.
@@ -175,17 +191,26 @@ curl -X DELETE -H "Authorization: Bearer $CLOUDPRESS_TOKEN" \
 `address` is lowercased; `target_email` is the owning principal's primary address.
 The owning principal and its other aliases are left alone — only this one entry goes.
 
-**Codes:** **`404`** `unknown_alias`, **`422`** `alias_remove_failed`.
+**Codes:** **`404`** `unknown_alias`, **`422`** `alias_remove_failed`, **`503`**
+`aliases_unavailable`.
 
-**`404` `unknown_alias` is fail-safe, not authoritative.** The owner is located
-through a tolerant tenant-scoped read *before* the write is attempted, so an upstream
-read failure produces the same `404` and no write happens. A `404` here means "we did
-not find an owner", which covers both "no such alias" and "we could not ask". Retry
-before concluding the alias is gone.
+**`404` `unknown_alias` is authoritative.** The owner is located through a strict
+tenant-scoped read *before* the write is attempted, so it means the mail server was asked
+and nothing in this mailspace carries that address. A lookup that could not be performed
+answers **`503`** `aliases_unavailable` instead, and no write is attempted on either path
+— a `404` is a terminal answer to a question, and it must not be given for a question
+that was never asked.
+
+**`503` here is indeterminate on the write leg**, the same as on `POST`: it also covers a
+removal whose outcome is unknown. Removing an alias that is already gone is a no-op, so a
+retry is safe.
 
 The owner lookup is deliberately done first so that an address which is not an alias
-*in this mailspace* answers `404` rather than a service-level `422` — the two failure
-shapes stay distinct.
+*in this mailspace* answers `404` rather than a service-level `422` — the three failure
+shapes stay distinct: `404` nothing holds it, `422` the server refused the write, `503`
+we could not ask.
+
+`errors[0]` on the `422` is curated text, not the mail server's own string — as on `POST`.
 
 ---
 
@@ -240,10 +265,16 @@ Query params: `q` — optional, case-insensitive substring, matched against the 
 **The index carries no `members` key.** Only the count. Use the show endpoint for the
 address list.
 
-**Codes:** **`503`** `group_members_unavailable` — the member tally could not be read.
-This endpoint refuses to report `0` for every group when it could not ask, so a `503`
-here is the honest answer to a transient upstream failure and is retryable. The guard
-covers the tally read alone: a failure anywhere else in the action is a genuine `500`.
+**Codes: two distinct `503`s, and which one you get says which read failed.** Both are
+retryable, and both exist so the endpoint never reports a confident lie.
+
+| Code | Meaning |
+|---|---|
+| `groups_unavailable` | The **group list** could not be read, so nothing about this mailspace's groups is known. This is what a full mail-server outage answers. Never an empty `groups` array instead. |
+| `group_members_unavailable` | The groups came back but the member **tally** did not — a partial failure, and the only case left for this code here. The endpoint refuses to report `member_count: 0` for every group when it could not ask. |
+
+Each guard covers its own read alone: a failure anywhere else in the action is a genuine
+`500`.
 
 **Ceiling.** The group list and the member tally are two separate capped reads, each
 bounded at 500 upstream rows, and both draw from the same account/group population.
@@ -270,6 +301,13 @@ The index fields plus:
 | `member_count` | Integer | Here this is `members.length`. On the index it comes from a separate tenant-wide tally, so the two are computed differently and can disagree when the index's cap bites. |
 
 **Codes:** **`404`** `unknown_group`, **`503`** `group_members_unavailable`.
+
+**The `404` is the one read failure on this surface that is still reported as "not
+found".** Unlike the index, the by-id principal lookup that resolves `:stalwart_id` is
+tolerant: a mail server that cannot be read yields nothing and this endpoint answers
+`404` `unknown_group`, indistinguishable from a group that does not exist or belongs to
+another mailspace. Do not read a single `404` here as proof the group is gone — the index
+is the authoritative check.
 
 The member read **on this endpoint** is strict: `[]` in a `200` body means "we asked,
 and the group is empty". It never stands in for a failed read, because this endpoint
@@ -415,12 +453,8 @@ principal in the same read.
 Scope `mailspace:read`.
 
 Query params: `q` — optional, case-insensitive substring, matched against the list's
-**primary address** and its **`name`** (the address local part).
-
-**Note the asymmetry with groups**, whose `q` matches the address and the
-**`description`**. The same-looking parameter searches a different second field on the
-two resources: searching mailing lists for display-name text will not match unless that
-text happens to be in the local part.
+**primary address** and its **`description`**. Same two fields as the groups index, and
+the same predicate.
 
 ```json
 {
@@ -446,16 +480,22 @@ text happens to be in the local part.
 **Unlike the groups index, this index carries the full `members` list** — there is no
 separate show call needed to see recipients.
 
-**Ceiling.** One capped read, bounded at 500 lists.
+**Ceiling.** One capped read, bounded at 500 lists. Truncation at the cap is silent — it
+is the one way this list is still quietly short.
 
-**Codes:** the inherited gates only.
+**Codes:** **`503`** `mailing_lists_unavailable` — the list read could not be performed.
+The read is strict, so an empty `mailing_lists` array in a `200` is authoritative and
+never stands in for a failed read.
 
 #### GET /api/mailspace/:mailspace_id/mailing_lists/:stalwart_id — one mailing list
 
 Scope `mailspace:read`. Returns `{"mailing_list": { … }}` with **exactly the index row
 fields** — there is no extra field on show, unlike groups.
 
-**Codes:** **`404`** `unknown_mailing_list`.
+**Codes:** **`404`** `unknown_mailing_list`. As on the groups show endpoint, the by-id
+principal lookup behind it is **tolerant**, so this `404` also covers "the mail server
+could not be read" — it is the exception to this file's otherwise strict reads, and the
+index is the authoritative check.
 
 #### POST /api/mailspace/:mailspace_id/mailing_lists — create a mailing list
 

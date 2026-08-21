@@ -111,20 +111,29 @@ Every key in both arrays is **always present**; nullable ones are emitted as exp
 `pending` is ordered by `scheduled_deletion_at` (soonest first) and is **not** filtered
 by `q` — it is a short fixed to-do list, not a searchable index.
 
-**An empty `mailboxes` array is not proof the mailspace has no mailboxes.** The
-underlying principal read is tolerant: when the mail server cannot be reached it yields
-nothing and this endpoint still answers **200** with `"mailboxes": []`, while `pending`
-(which comes from local state) stays populated. There is no error code for that case.
-A client that reconciles its own state against this array must not treat an empty
-`mailboxes` with a non-empty `pending`, or an empty `mailboxes` on a mailspace it
-believes is populated, as authoritative.
+**An empty `mailboxes` array is authoritative.** The underlying principal read is
+strict: a mailspace whose mailboxes could not be read answers **503**
+`mailboxes_unavailable`, never **200** with an empty array. So `"mailboxes": []` means
+the mail server was asked and holds none, and a client may reconcile its own state
+against it.
+
+`mailboxes_unavailable` covers **every** failure of that one read — unreachable, timed
+out, a 5xx, or the platform's own mail-server credential refused — and only that read. A
+bug anywhere else in the endpoint is a 500, not this code. Note that `pending` is **not**
+returned alongside the 503: the response is the error envelope and nothing else, even
+though `pending` comes from local state and is still knowable. Retry rather than treating
+the mailspace as empty.
 
 **Ceiling: the mail server is asked for at most 500 accounts.** A mailspace holding
 more than that cannot reach the remainder, and `q` filters the already-capped set in
 memory rather than narrowing the query.
 
 Mailboxes already hard-deleted whose mail the server is still holding are **deliberately
-not** in this response — see [Purged Mailboxes](#purged-mailboxes).
+not** in this response — see [Purged Mailboxes](#purged-mailboxes). That bucket's own read
+is skipped entirely here rather than computed and discarded, so a failure to read it can
+never decide this endpoint's status.
+
+**Codes:** **503** `mailboxes_unavailable`.
 
 ```bash
 curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
@@ -908,16 +917,21 @@ snapshot sent with no password answers **409** `not_recoverable`, not **400**.
 |---|---|---|
 | `password_blank` | **400** | No password supplied. |
 | `unknown_purged_mailbox` | **404** | No such snapshot in **this** mailspace. |
-| `not_recoverable` | **409** | The window has closed; the mail is gone. |
-| `restore_failed` | **422** | The restore did not happen. Covers: the address has been taken by a new mailbox since; the package's mailbox limit no longer has room; the mail server has already erased the account; the server refused; or the attempt failed part-way. |
+| `not_recoverable` | **409** | **Terminal — the mail is gone, do not retry.** Two paths reach it: the retention window had already closed, or the pre-flight read of the mail server's pending-erase list **succeeded** and reported the server is no longer holding this account. On the second path the snapshot is consumed on the way out, so a retry answers **404** `unknown_purged_mailbox`. |
+| `restore_failed` | **422** | The mail server **answered** and the restore did not happen. Covers: the address has been taken by a new mailbox since; the package's mailbox limit no longer has room; the server refused; or the attempt failed part-way. |
 | `restore_unavailable` | **503** | The pre-flight read of the mail server's pending-erase list **could not be performed**, so nothing was attempted. The snapshot is untouched. This is the one failure here that can be stated to have changed nothing. |
 
-**`restore_failed` is usually retryable but not always.** The restore is idempotent —
-it skips straight to reattaching when the account already exists — so a retry is the
-right move on anything that looks transient. The exception: when the pre-flight read
-succeeds and reports the mail server is **no longer holding** the account, the snapshot
-is **deleted** and this same **422** is returned; a retry then answers **404**
-`unknown_purged_mailbox`. Distinguish by re-reading the index, not by retrying blindly.
+**`restore_failed` is retryable.** The restore is idempotent — it skips straight to
+reattaching when the account already exists — so a retry is the right move on anything
+that looks transient. The one case that is *not* retryable is broken out into **409**
+`not_recoverable` rather than sharing this code, precisely so a client does not have to
+guess: when the pre-flight read succeeds and reports the mail server is **no longer
+holding** the account, the snapshot is deleted and the answer is the 409.
+
+**The three failure statuses answer three different questions**, and this endpoint is the
+clearest place on the mail surface to learn the pattern: **409** means nothing can be done
+(the mail is gone), **422** means the server refused and a retry may work, **503** means
+the check could not be made and nothing was attempted at all.
 
 **Second exception, and it never clears: account recovery is an Enterprise capability
 upstream.** On a deployment without it the mail server refuses every attempt, and that
@@ -947,6 +961,13 @@ An item lands here when a user deletes a message; the mail server keeps it until
 distinct error code: on a build without it, `index` answers **200** with an empty
 `archived_items` array and every by-id action answers **404** `unknown_archived_item`.
 "Not licensed" and "nothing archived" are deliberately indistinguishable.
+
+That holds even though every read here is strict, and the reason is worth carrying: the
+mail server answers a request for a licensed-only object with a **per-method error** —
+which is an *answer*. So the licence gate degrades to the empty list and the generic 404,
+while a mail server that gave **no** answer at all (unreachable, timed out, a 5xx) is a
+**503** instead. Unreachable is therefore distinguishable from an empty archive.
+Unlicensed is not.
 
 **Cross-tenant safety is enforced here, and it is why the 404 is generic.** Item ids are
 global handles on the mail server — the transport does not scope them — so every by-id
@@ -998,10 +1019,11 @@ another tenant's archive. One JMAP round trip per 8 mailboxes.
 
 - **Capped at 500 items per mailbox.** Beyond that the list is truncated with **nothing
   in the response** to say so.
-- **A mail-server failure degrades to an empty result**, so `archived_items: []` with a
-  **200** does not distinguish "nothing archived", "Enterprise not licensed" and "the
-  mail server could not be asked". The **503** `archived_items_unavailable` below covers
-  only the failures this endpoint can see for itself.
+- **An unlicensed mail server also answers `[]`**, so `archived_items: []` with a **200**
+  does not distinguish "nothing archived" from "Enterprise not licensed". It does **not**
+  hide "the mail server could not be asked" — that is the **503**
+  `archived_items_unavailable`, and it is the only meaning of an empty list this endpoint
+  rules out.
 
 ```json
 { "archived_items": [ { "id": "ai-42", "…": "…" } ] }
@@ -1017,7 +1039,9 @@ another tenant's archive. One JMAP round trip per 8 mailboxes.
 
 The same fields as the index. **The message body is not here** — use `download`.
 
-**Codes:** **404** `unknown_archived_item`.
+**Codes:** **404** `unknown_archived_item`; **503** `archived_item_lookup_unavailable`
+(the ownership lookup could not be performed, so the item is neither confirmed nor
+denied — retriable, and it must not be read as the item being gone).
 
 #### POST .../archived_items/:stalwart_id/restore — queue a restore
 
@@ -1043,9 +1067,22 @@ new id** and leaves `GET .../archived_items` entirely — so the poll signal is 
 item's disappearance from that list, and there is no id to follow it by. Watch the
 list, not the item.
 
-**Codes:** **404** `unknown_archived_item` (also the answer when the item is gone by the
-time the restore resolves the id again — a client retrying its own timed-out restore is
-the realistic case); **422** `restore_failed` (the mail server refused).
+**Codes:**
+
+| Code | Status | Meaning |
+|---|---|---|
+| `unknown_archived_item` | **404** | No such item, not yours, or it was gone by the time the restore resolved the id again — a client retrying its own timed-out restore is the realistic case. |
+| `restore_failed` | **422** | The mail server **answered** and refused. Nothing was queued. |
+| `archived_item_lookup_unavailable` | **503** | The ownership lookup could not be performed, so **nothing was sent**. The item is untouched. |
+| `restore_unconfirmed` | **503** | **Indeterminate.** The status patch went out and its fate is unknown, so the restore may already be queued. |
+
+**Two 503s that promise opposite things, and the distinction is the point.**
+`archived_item_lookup_unavailable` means nothing was attempted; `restore_unconfirmed`
+means something was attempted and the outcome is unknown. On the second, re-read the item
+(or the index) before retrying rather than assuming the restore failed — and note this is
+also the opposite promise from `restore_unavailable` on the purged-mailbox path, which
+means nothing happened. Do not generalise across the two surfaces from the word
+"unavailable".
 
 #### DELETE .../archived_items/:stalwart_id — erase permanently
 
@@ -1059,7 +1096,19 @@ succeeds.
 
 `subject` is read from the item before the erase and is `null` when it carried none.
 
-**Codes:** **404** `unknown_archived_item`; **422** `delete_failed`.
+**Codes:**
+
+| Code | Status | Meaning |
+|---|---|---|
+| `unknown_archived_item` | **404** | No such item, or not yours. |
+| `delete_failed` | **422** | The mail server **answered** and refused. Nothing was erased. |
+| `archived_item_lookup_unavailable` | **503** | The ownership lookup could not be performed, so **nothing was sent**. The item is untouched. |
+| `delete_unconfirmed` | **503** | **Indeterminate**, and this erase is irreversible: the item may already be gone. |
+
+**On `delete_unconfirmed`, re-read the item before doing anything else.** It is the one
+place on this surface where an unknown outcome is unrecoverable, so treating it as "the
+delete failed" is the worst of the three available guesses. `GET` the item: a **404**
+means it went through.
 
 #### GET .../archived_items/:stalwart_id/download — the original message
 
@@ -1084,7 +1133,8 @@ Failures **are** JSON, in the usual envelope:
 | Code | Status | Meaning |
 |---|---|---|
 | `unknown_archived_item` | **404** | No such item in this workspace. |
-| `download_unavailable` | **404** | The item exists but its stored message could not be read back from the mail server. Note it is a **404**, not a 503 — do not key retry logic on the status alone. |
+| `download_unavailable` | **404** *or* **503** | The message could not be delivered. **The status is the difference, and this is the one code on the mail surface where you must read it:** **404** means the mail server answered that the blob is gone — terminal, stop. **503** means the read failed for any other reason (unreachable, or the platform's own credential refused) — the message may still be there, so retry. One code, because it is one fact about one resource; the status carries what to do next. |
+| `archived_item_lookup_unavailable` | **503** | The ownership lookup could not be performed. |
 
 ```bash
 curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \

@@ -294,7 +294,7 @@ Removing a user's role on an account revokes their OAuth tokens and sessions for
 | `422` | Validation failure or permission restriction (e.g. inherited role, reseller-only, resize constraints); billing still settling (`billing_settling`); payment could not be initiated for an order/plan-change/domain order (`cart_pay_failed`); a site's transactional email not provisioned (`mail_not_provisioned`) or not active (`mail_not_active`) | `{"errors":["..."]}`, often with a `"code"` |
 | `429` | The global rate limit (600/10min) — **empty body**. Also two per-endpoint limiters that *do* carry a body, both one run per 5 minutes: `POST /api/mailspace/:id/domains/dns_check` (per domain) and `POST /api/sites/:id/mail/dns_check` (per site, shared with the control panel) | Global: empty. The two DNS checks: `{"errors":["..."],"code":"rate_limited"}` |
 | `502` | Upstream failure — Bunny (CDN/Shield), the domain registrar, or the transactional-email provider. **The three use different body shapes**, so don't parse them with one branch. | Bunny: `{"error":"<message>"}` (a bare `error` string, no `code`). Registrar: `{"errors":["..."],"code":"..."}` — `registrar_unavailable`, `authcode_unavailable` (EPP-code fetch) or `process_unavailable` (process resend/cancel). Transactional email: `{"errors":["..."],"code":"log_search_failed"}` on `GET /api/sites/:id/mail/logs`. |
-| `503` | Feature disabled (`domain-registration` flag); no registrar configured for a TLD; mail hosting not configured (`stalwart_unavailable`, on **every** `/api/mailspace/:id/…` endpoint, reads included); transactional email not configured (`mailchannels_unavailable`); a mail-server read that could not be **performed** — as distinct from a refusal — on mailbox force-delete (`delete_unavailable`) or purged-mailbox restore (`restore_unavailable`), where nothing was decided and a retry is worth making | `{"errors":["..."],"code":"feature_disabled"/"registrar_unavailable"/"missing_api_key"/"stalwart_unavailable"/"mailchannels_unavailable"/"delete_unavailable"/"restore_unavailable"}` |
+| `503` | Feature disabled (`domain-registration` flag); no registrar configured for a TLD; mail hosting not configured (`stalwart_unavailable`, on **every** `/api/mailspace/:id/…` endpoint, reads included); transactional email not configured (`mailchannels_unavailable`); **any mail-server read or write that could not be performed** — as distinct from one the mail server refused — under a per-resource code, see the mailspace read-failure convention below | `{"errors":["..."],"code":"feature_disabled"/"registrar_unavailable"/"missing_api_key"/"stalwart_unavailable"/"mailchannels_unavailable"/"mailboxes_unavailable"/"domains_unavailable"/"aliases_unavailable"/"groups_unavailable"/"mailing_lists_unavailable"/"archived_items_unavailable"/"…"}` |
 
 > **Note:** there is **no longer** a generic `domains`/`backups` "feature flag → 503" model. DNS, domains, backups, and restores are no longer feature-flag gated. The only `FeatureFlag` 503 in the API is the `domain-registration` flag. CDN/Shield availability is signaled by **`409`** (`cdn_not_active`/`shield_not_active`), and Shield plan access by **`403`** (`shield_not_in_plan`/`shield_premium_required`).
 
@@ -493,6 +493,35 @@ Domain-registration mutations may complete synchronously (200) or open a registr
   `pending_delete` (being soft-deleted is its precondition), and the **primary-domain
   verification** endpoint does not apply `not_provisioned` (it runs before provisioning is
   possible).
+- **Mailspace read failures are `503` with a per-resource code, and an empty collection
+  is never one of them.** Every index inside a mailspace reads the mail server live, and
+  each answers its own code when that read could not be **performed** —
+  `mailboxes_unavailable`, `domains_unavailable`, `aliases_unavailable`,
+  `groups_unavailable`, `mailing_lists_unavailable`, `archived_items_unavailable`,
+  `purged_mailboxes_unavailable`. The code names *which* read failed, which is the point:
+  `GET .../groups` has two, and `group_members_unavailable` now means only that the member
+  tally failed while the group list itself came back. **So an empty array in a `200` means
+  the mail server was asked** — a `200` no longer hides a failed read, and a client may
+  reconcile its own state against it. That buys honesty about the read, **not
+  completeness**: every one of these lists is capped upstream (500 rows) and truncates
+  silently, with no total and no flag, and `purged_mailboxes` has the worst of it — its cap
+  is applied server-wide *before* tenant filtering, so an empty `200` there is still not
+  proof the mail is gone. Three further exceptions, none of which generalises: mailbox mail
+  rules answer **`422`** `mail_rules_unavailable` rather than a 503; the app-password list,
+  the masked-email list, the delivery logs and the by-id group and mailing-list lookups are
+  still **tolerant** and degrade to an empty result or a `404`.
+- **On a mailspace write, `503` answers one of two opposite questions — check which.**
+  The distinction is deliberate and it is per code, not per status: some `503`s mean
+  *nothing was attempted*, others mean *something was attempted and the outcome is
+  unknown*. `restore_unavailable` (purged-mailbox restore) and
+  `archived_item_lookup_unavailable` mean nothing happened and the resource is untouched.
+  `restore_unconfirmed` / `delete_unconfirmed` (archived mail) and `aliases_unavailable`
+  on an alias write mean the request went out and its fate is unknown — **re-read the
+  resource before retrying**, and treat `delete_unconfirmed` with particular care, since
+  that erase is irreversible. `delete_unavailable` on mailbox force-delete is a third
+  thing again: the mailbox **is** gone from the mail server, and what could not be
+  established is whether its mail is still recoverable. A **`422`** is the only answer
+  that means the mail server replied and refused.
 - **Same code, different body.** A mailspace `pending_delete` **`403`** carries only
   `errors` and `code` — **no `delete_scheduled_at`**, unlike the site lock below. And a
   cPanel account scheduled for deletion uses a *different* code entirely
