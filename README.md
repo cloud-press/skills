@@ -62,9 +62,16 @@ The CloudPress REST API, end to end:
 - **cPanel hosting** — accounts, packages and resizes, domains, passwords, and
   control-panel sessions
 - **Mailspace** — mail hosting purchase, resize, and domain verification
+- **Mailboxes and mail management** — mailboxes, app passwords, mail rules,
+  vacation responses, aliases, groups, mailing lists, masked emails, mail
+  domains and their ownership verification, deleted-mail recovery, and
+  delivery logs
+- **Transactional site email** — sender settings, send logs, mail metrics, and
+  the sender-DNS check
 - **CDN, cache, edge rules, and logs** — pull-zone config and cache layers
 - **Shield** — WAF rules, bot detection, rate limits, access lists, events
-- **Metrics** — bandwidth, cache, Shield, and resource utilization
+- **Metrics** — bandwidth, cache, Shield, transactional mail, and resource
+  utilization
 - **Accounts, users, and roles** — hierarchy, sub-accounts, invitations
 - **Domain registration** — registrations, contacts, glue hosts
 - **Async tasks** — the 202-and-poll pattern and task status values

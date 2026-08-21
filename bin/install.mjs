@@ -210,10 +210,13 @@ function pluginInstalled(home) {
 const TOPIC_TABLE = [
   ['Auth, errors, conventions, authorization model', 'SKILL.md'],
   ['Accounts, users, roles, API keys', 'reference/endpoints-accounts.md'],
-  ['Sites, backups, exports, restores, SSO', 'reference/endpoints-sites.md'],
+  ['Sites, backups, exports, restores, SSO, transactional email', 'reference/endpoints-sites.md'],
   ['DNS zones and records; domains and registration', 'reference/endpoints-dns.md, reference/endpoints-domains.md'],
   ['Orders, carts, Mailspace mail hosting', 'reference/endpoints-orders.md'],
   ['cPanel hosting accounts', 'reference/endpoints-cpanel.md'],
+  ['Mailboxes, app passwords, mail rules, deleted-mail recovery', 'reference/endpoints-mailboxes.md'],
+  ['Mail aliases, groups, mailing lists, masked emails, delivery logs', 'reference/endpoints-mail-routing.md'],
+  ['Mailspace domains, ownership verification, purge', 'reference/endpoints-mailspace.md'],
   ['CDN, cache, edge rules, logs; Shield (WAF, bots)', 'reference/endpoints-cdn.md, reference/endpoints-shield.md'],
   ['Async tasks and metrics', 'reference/endpoints-tasks.md'],
   ['MCP server and tool catalog', 'reference/mcp-server.md'],
@@ -247,7 +250,7 @@ function agentsBlock() {
 function cursorRule() {
   return [
     '---',
-    'description: CloudPress REST API reference (sites, DNS, domains, orders, cPanel, Mailspace, CDN, Shield, webhooks, MCP)',
+    'description: CloudPress REST API reference (sites, DNS, domains, orders, cPanel, Mailspace mail hosting, transactional email, CDN, Shield, webhooks, MCP)',
     'globs:',
     'alwaysApply: false',
     '---',

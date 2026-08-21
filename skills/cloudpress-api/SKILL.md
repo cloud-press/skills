@@ -1,19 +1,20 @@
 ---
 name: cloudpress-api
 description: >-
-  CloudPress REST API reference for building integrations. Covers authentication
-  (session tokens, API keys, OAuth 2.1 access tokens and scopes), all endpoints
-  (sites, cPanel hosting, Mailspace, domains, DNS, orders/carts, backups, SSO,
-  CDN, cache, edge rules, logs, Shield/WAF, metrics, tasks, accounts, users,
-  domain registration), request parameters, response shapes, error handling,
-  async task and registrar-process patterns, outbound billing webhooks (site,
-  domain, and cPanel lifecycle events), rate limiting, pagination, and the
-  authorization and account/role/brand model. Also covers the CloudPress MCP
-  (Model Context Protocol) server — connecting an MCP client such as Claude
-  Desktop/Cowork, the OAuth audience binding, JSON-RPC protocol, and tool
-  catalog. Activate when the user asks about the CloudPress API, how to call an
-  endpoint, what parameters to pass, what a response looks like, OAuth scopes,
-  how to set up the CloudPress MCP server, or how to integrate with CloudPress
+  CloudPress REST API reference for building integrations. Covers
+  authentication (session tokens, API keys, OAuth 2.1 tokens and scopes), all
+  endpoints (sites, cPanel hosting, Mailspace mail hosting — mailboxes,
+  aliases, groups, mail logs — domains, DNS, orders/carts, backups, SSO, CDN,
+  cache, edge rules, logs, Shield/WAF, metrics, tasks, accounts, users, domain
+  registration), parameters, response shapes, error handling, async
+  task/registrar-process patterns, outbound billing webhooks (site, domain,
+  cPanel events), rate limiting, pagination, and the
+  authorization/account/role/brand model. Also covers the CloudPress MCP
+  (Model Context Protocol) server — connecting an MCP client (Claude
+  Desktop/Cowork), the OAuth audience binding, JSON-RPC protocol, and tool
+  catalog. Activate when the user asks about the CloudPress API, how to call
+  an endpoint, what parameters to pass, what a response looks like, OAuth
+  scopes, how to set up the MCP server, or how to integrate with CloudPress
   programmatically.
 user-invocable: false
 ---
@@ -39,7 +40,9 @@ Activate this skill when:
 - User is debugging a 400, 401, 402, 403, 404, 409, 422, 429, 502, or 503 from the API
 - User asks about async operations, task polling, registrar processes, or completion callbacks
 - User asks about **billing webhooks** (outbound site-subscription lifecycle webhooks configured on a billing plan) — what events fire, the payload shape, or why a domain/registrar event didn't produce one
-- User asks about **cPanel hosting accounts** or **Mailspace mail hosting** through the API — ordering, resizing, domains, passwords, control-panel sessions
+- User asks about **cPanel hosting accounts** through the API — ordering, resizing, domains, passwords, control-panel sessions
+- User asks about **Mailspace mail hosting** through the API — ordering or resizing a mailspace, or managing what is inside one: mailboxes, app passwords, mail rules, vacation responses, aliases, groups, mailing lists, masked emails, mail domains and their ownership verification, deleted-mail recovery, or delivery logs
+- User asks about a WordPress site's **transactional email** through the API — sender settings, send logs, mail metrics, or the sender-DNS check
 - User asks how to set up, configure, or connect the CloudPress **MCP server** (e.g. in Claude Desktop/Cowork), what MCP tools exist, or why an MCP token is rejected
 - User is building an integration with CloudPress
 
@@ -89,7 +92,10 @@ set is exactly:
   just `{"errors":["Missing X-Auth-Account"]}`
 - `POST /api/mailspace` — mailspace **create** only; it answers `400` with
   `code: "account_required"` and a longer message. The two codes mean the same thing on
-  different routes.
+  different routes. The nested `/api/mailspace/:mailspace_id/…` routes do **not** inherit
+  this: sent without the header, they resolve the mailspace from the ones the token's user
+  can reach, and an inaccessible guid is a **`404`** with an empty body — deliberately
+  indistinguishable from one that does not exist.
 
 Nothing else requires it. In particular the **webhook** endpoints do not:
 `GET /api/webhooks/task` needs no account at all, and `POST /api/webhooks/task/:id` has
@@ -176,14 +182,14 @@ There are **no default scopes** — every resource scope is opt-in. The complete
 
 | Scope | Grants |
 |---|---|
-| `sites:read` | Site read + nested site reads (show/index, backups list, cache status, CDN status, variants list, tasks, edge-rules list, Shield reads, logs, and **all three metrics endpoints** — resources, CDN, Shield). Note `POST /api/sites/:id/metrics/cdn` is a **read** despite the POST verb: the body carries the query window, and the scope it requires is `sites:read`. |
-| `sites:write` | Site + nested site writes (update/destroy, backups, backup exports, cache, restart, restore, edge rules, Shield writes, certificates, site-domain CRUD, variant change). **Not site creation** — `POST /api/sites` is a no-op stub returning `400`; sites are created by ordering one via `POST /api/orders`. |
+| `sites:read` | Site read + nested site reads (show/index, backups list, cache status, CDN status, variants list, tasks, edge-rules list, Shield reads, logs, **all four metrics endpoints** — resources, CDN, Shield, transactional mail — and the transactional-email overview and send logs). Note `POST /api/sites/:id/metrics/cdn` is a **read** despite the POST verb: the body carries the query window, and the scope it requires is `sites:read`. |
+| `sites:write` | Site + nested site writes (update/destroy, backups, backup exports, cache, restart, restore, edge rules, Shield writes, certificates, site-domain CRUD, variant change, transactional-email sender settings, **lifting** a transactional-email suspension — the endpoint is a `DELETE` that clears a hold, it does not apply one — and the sender-DNS re-check). **Not site creation** — `POST /api/sites` is a no-op stub returning `400`; sites are created by ordering one via `POST /api/orders`. |
 | `domains:read` | Domains list/show/query/available; domain-registration index/show/check/suggestions; contacts/hosts/processes reads |
 | `domains:write` | Domain-registration mutations; domain-contact create/update/destroy/resend; host/process writes |
 | `dns:read` | DNS zones index/show/dns_stats; DNS records index/show |
 | `dns:write` | DNS zone & record create/update/destroy |
-| `mailspace:read` | Mailspace list/show |
-| `mailspace:write` | Mailspace purchase/resize/delete |
+| `mailspace:read` | Mailspace list/show, **and every read inside a mailspace** — mailboxes (plus the address-availability check), mailbox app-password list, mailbox mail rules, vacation responses, aliases, groups, mailing lists, masked emails, mail domains with their DNS records and verification status, the purged-mailbox recovery list, archived (deleted) mail **including the raw-message download**, and delivery logs. This is not a metadata-only scope — read the warning below before granting it. |
+| `mailspace:write` | Mailspace purchase/resize/delete, **and every mutation inside a mailspace** — mailbox create/update/delete/restore and irreversible force-delete, app-password mint/update/revoke, mail-rule create/update/delete/toggle/move/adopt, vacation responses, aliases, groups, mailing lists, masked emails, mail-domain CRUD with DNS re-check and ownership verification, purged-mailbox restore, archived-mail restore/delete, and the immediate permanent purge of a soft-deleted mailspace. |
 | `billing:read` | Orders index/show; subscriptions index/show; carts show |
 | `cpanel:read` | cPanel account list/show; cPanel account domain **list** — reads only |
 
@@ -212,6 +218,20 @@ as "OAuth cannot spend the account's money" — it can.
 account's money and change its recurring bill. Treat those two as billing-capable when
 deciding what to request or grant. Only the *order-placing* and *cPanel* endpoints listed
 above are genuinely out of OAuth's reach.
+
+**A second consequence — data access, not only money.** The two `mailspace` scopes are
+often assumed to cover subscription metadata. They do not:
+
+- **`mailspace:read` reaches mail itself.** It lists a mailspace's mailboxes, reads its
+  delivery logs, and — where the mail platform's archive feature is available — lists a
+  mailbox's deleted mail and **downloads a raw message**.
+- **`mailspace:write` reaches irreversible destruction.** Mailbox force-delete erases the
+  mail the ordinary restore path exists to bring back, and the mailspace purge destroys a
+  soft-deleted mailspace immediately rather than at the end of its retention window.
+
+There is no narrower mail scope to request instead, and no separate scope for either
+capability. Grant `mailspace:read` only where reading a customer's mail is intended, and
+`mailspace:write` only to a client that genuinely administers mail.
 
 **Endpoints unavailable via OAuth** (no scope declared → fail-closed): account CRUD & roles, API keys, users, `user_roles`, global `tasks`, SSO (site and top-level), webhooks, the domain-order endpoints (`POST /api/orders/domain`, `POST /api/domain_registrations/:id/registrant_change`), **every cPanel write** (account order/resize/cancel, password, purge, control-panel session, domain add/remove), and `POST`/`PATCH`/`DELETE` on `/api/orders`. These require a session or API-key credential.
 
@@ -265,16 +285,16 @@ Removing a user's role on an account revokes their OAuth tokens and sessions for
 
 | Status | When it occurs | Body shape |
 |--------|---------------|------------|
-| `400` | Missing required header; invalid/no-op params; **order & site-resize validation errors** (unknown variant/location/term/product); `no_default_payment_method`; OAuth picker/DCR errors | `{"errors":["..."]}` often with a `"code"`; OAuth: `{"error":"...","error_description":"..."}` |
+| `400` | Missing required header; invalid/no-op params; **order & site-resize validation errors** (unknown variant/location/term/product); `no_default_payment_method`; a non-numeric `days` on mail metrics (`invalid_days`); OAuth picker/DCR errors | `{"errors":["..."]}` often with a `"code"`; OAuth: `{"error":"...","error_description":"..."}` |
 | `401` | Authentication failed (no/invalid token, IP blocked, trial account, account mismatch); admin-only endpoint with non-admin credential; `DELETE /api/accounts/:id` refusing to delete the caller's only remaining account; OAuth token bound to a non-`/api` audience; a domain-order or cPanel-write endpoint called with a system account-bearer key (`user_required`) | Empty + `WWW-Authenticate: Token realm="Application"`; `{"error":"invalid_token",...}` for the audience case; `{"errors":[...],"code":"user_required"}` for the account-bearer case |
 | `402` | Service suspended for unpaid invoice (dunning); registrar fee gate (privacy/registrant change) | `{"errors":["..."],"code":"service_suspended","invoice":{...}}` or `{...,"code":"payment_required","price":{...},"portal_url":"..."}` |
-| `403` | Insufficient role (`{"errors":["Not Authorized"]}`); OAuth scope failure; Shield not in plan / premium required | `{"errors":["Not Authorized"]}` or `{"error":"insufficient_scope"/"shield_not_in_plan"/"shield_premium_required"}` |
+| `403` | Insufficient role (`{"errors":["Not Authorized"]}`); OAuth scope failure; Shield not in plan / premium required; inside a mailspace — no edit permission (`not_authorized`), staff/dunning hold (`mailspace_suspended`), or soft-deleted (`pending_delete`) | `{"errors":["Not Authorized"]}` or `{"error":"insufficient_scope"/"shield_not_in_plan"/"shield_premium_required"}` |
 | `404` | Resource not found or not accessible to this token | Usually empty (`head`); some render `{"errors":[...]}` |
-| `409` | Conflict — Bunny resource not active (`cdn_not_active`, `shield_not_active`); registrar process already in flight (`registration_busy`) | `{"error":"cdn_not_active"}` / `{"errors":[...],"code":"registration_busy",...}` |
-| `422` | Validation failure or permission restriction (e.g. inherited role, reseller-only, resize constraints); billing still settling (`billing_settling`); payment could not be initiated for an order/plan-change/domain order (`cart_pay_failed`) | `{"errors":["..."]}`, often with a `"code"` |
-| `429` | Rate limit exceeded (600/10min) | Empty |
-| `502` | Upstream failure — Bunny (CDN/Shield) or the domain registrar. **The two use different body shapes**, so don't parse them with one branch. | Bunny: `{"error":"<message>"}` (a bare `error` string, no `code`). Registrar: `{"errors":["..."],"code":"..."}` — `registrar_unavailable`, `authcode_unavailable` (EPP-code fetch) or `process_unavailable` (process resend/cancel). |
-| `503` | Feature disabled (`domain-registration` flag) or no registrar configured for a TLD | `{"errors":["..."],"code":"feature_disabled"/"registrar_unavailable"/"missing_api_key"}` |
+| `409` | Conflict — Bunny resource not active (`cdn_not_active`, `shield_not_active`); registrar process already in flight (`registration_busy`); mailspace not yet in the mail platform (`not_provisioned`); a verification retry on a mailspace that is already set up (`already_provisioned`) | `{"error":"cdn_not_active"}` / `{"errors":[...],"code":"registration_busy",...}` |
+| `422` | Validation failure or permission restriction (e.g. inherited role, reseller-only, resize constraints); billing still settling (`billing_settling`); payment could not be initiated for an order/plan-change/domain order (`cart_pay_failed`); a site's transactional email not provisioned (`mail_not_provisioned`) or not active (`mail_not_active`) | `{"errors":["..."]}`, often with a `"code"` |
+| `429` | The global rate limit (600/10min) — **empty body**. Also two per-endpoint limiters that *do* carry a body, both one run per 5 minutes: `POST /api/mailspace/:id/domains/dns_check` (per domain) and `POST /api/sites/:id/mail/dns_check` (per site, shared with the control panel) | Global: empty. The two DNS checks: `{"errors":["..."],"code":"rate_limited"}` |
+| `502` | Upstream failure — Bunny (CDN/Shield), the domain registrar, or the transactional-email provider. **The three use different body shapes**, so don't parse them with one branch. | Bunny: `{"error":"<message>"}` (a bare `error` string, no `code`). Registrar: `{"errors":["..."],"code":"..."}` — `registrar_unavailable`, `authcode_unavailable` (EPP-code fetch) or `process_unavailable` (process resend/cancel). Transactional email: `{"errors":["..."],"code":"log_search_failed"}` on `GET /api/sites/:id/mail/logs`. |
+| `503` | Feature disabled (`domain-registration` flag); no registrar configured for a TLD; mail hosting not configured (`stalwart_unavailable`, on **every** `/api/mailspace/:id/…` endpoint, reads included); transactional email not configured (`mailchannels_unavailable`); a mail-server read that could not be **performed** — as distinct from a refusal — on mailbox force-delete (`delete_unavailable`) or purged-mailbox restore (`restore_unavailable`), where nothing was decided and a retry is worth making | `{"errors":["..."],"code":"feature_disabled"/"registrar_unavailable"/"missing_api_key"/"stalwart_unavailable"/"mailchannels_unavailable"/"delete_unavailable"/"restore_unavailable"}` |
 
 > **Note:** there is **no longer** a generic `domains`/`backups` "feature flag → 503" model. DNS, domains, backups, and restores are no longer feature-flag gated. The only `FeatureFlag` 503 in the API is the `domain-registration` flag. CDN/Shield availability is signaled by **`409`** (`cdn_not_active`/`shield_not_active`), and Shield plan access by **`403`** (`shield_not_in_plan`/`shield_premium_required`).
 
@@ -379,6 +399,8 @@ at all, and some carry nothing. The shapes actually in use:
 | `{"status":"accepted","domain":"…","domain_type":"…"}` | `POST /api/cpanel_accounts/:username/domains` |
 | `{"id":"<guid>","ns1":"…","ns2":"…"}` **or** `{"id":"<guid>","cname":"…"}` | `POST /api/sites/:id/domains` — which of the two you get depends on how that domain has to be pointed (nameservers vs CNAME) |
 | **The resource's own body** | `PATCH /api/accounts/:id` (the account); a domain-registration or domain-contact mutation that opened a registrar process (its `show` body, carrying a `pending_process` block) |
+| **The verification block** (`{"verification":{"domain":…,"state":…,…}}`) | `POST /api/mailspace/:id/domain_verification` — provisioning is enqueued, not finished. Poll `GET` on the same path until `state` reads `"provisioned"`. |
+| `{"status":"queued"}` | `POST /api/sites/:id/mail/dns_check` — no id to poll; re-read the transactional-email overview for the result. |
 | `{"status":"accepted","task_id":<int>}` or `{"status":"accepted","noop":true}` | `POST /api/webhooks/cdn_cache` (infra-facing, not a customer endpoint) |
 
 That table is the complete set — no other `/api` endpoint answers `202`.
@@ -451,13 +473,42 @@ Domain-registration mutations may complete synchronously (200) or open a registr
 - **Bunny activation** — CDN/Shield endpoints return **`409`** `cdn_not_active` / `shield_not_active` when the underlying Bunny pull zone / shield zone hasn't been provisioned yet.
 - **Registrar availability** — registrar operations on a TLD with no configured registrar return **`503`** `registrar_unavailable`.
 - **cPanel availability** — cPanel hosting is limited to workspaces that are already cPanel customers; every `/api/cpanel_accounts` route returns **`403`** `{"errors":[...],"code":"cpanel_not_enabled"}` for any other workspace. A **`503`** `cpanel_unavailable` means the hosting platform could not be reached and is retryable; `cpanel_not_enabled` is not.
-- **Mail platform availability** — Mailspace writes return **`503`** `{"errors":["The mail server is not configured."],"code":"stalwart_unavailable"}` when mail hosting is not configured.
+- **Mail platform availability** — when mail hosting is not configured, **every**
+  `/api/mailspace/:id/…` endpoint returns **`503`**
+  `{"errors":["The mail server is not configured."],"code":"stalwart_unavailable"}`.
+  Reads included — this gate runs before the mailspace is even looked up, so it is not a
+  write-only refusal.
+- **Mailspace state gates** — the endpoints nested under `/api/mailspace/:id` apply four
+  further gates in this order, and a client should map each code to exactly one cause:
+  **`403`** `not_authorized` (no edit permission on the mailspace's own workspace),
+  **`403`** `mailspace_suspended` (staff block or dunning hold), **`403`** `pending_delete`
+  (mailspace soft-deleted), **`409`** `not_provisioned` (mailspace not yet in the mail
+  platform — complete domain verification first). Two of those four are decided on the
+  **HTTP verb**, not the action name — `not_authorized` and `pending_delete`: `GET` and
+  `HEAD` always pass, so **reads stay available on a soft-deleted mailspace for its whole
+  retention window**. `mailspace_suspended` is **not** verb-gated: a staff-blocked or
+  dunning-held mailspace refuses **reads as well as writes**, even though its message reads
+  "cannot be modified". Do not infer the verb rule from one code to the next.
+  **Two deliberate exceptions:** the mailspace **purge** endpoint does not apply
+  `pending_delete` (being soft-deleted is its precondition), and the **primary-domain
+  verification** endpoint does not apply `not_provisioned` (it runs before provisioning is
+  possible).
+- **Same code, different body.** A mailspace `pending_delete` **`403`** carries only
+  `errors` and `code` — **no `delete_scheduled_at`**, unlike the site lock below. And a
+  cPanel account scheduled for deletion uses a *different* code entirely
+  (`pending_deletion`). Three surfaces, two codes, three bodies — don't share one branch.
+- **Transactional site email** — `/api/sites/:id/mail` adds three of its own: **`503`**
+  `{"errors":["Transactional email is not available."],"code":"mailchannels_unavailable"}`
+  when the platform integration is not configured, **`422`** `mail_not_provisioned` when
+  the site has no transactional-email account, and **`422`** `mail_not_active` when it has
+  one that has not finished provisioning. A site that never provisioned mail is a normal
+  state, not an unknown record.
 - **Pending-delete lock (sites)** — `DELETE /api/sites/:id` is a *soft* delete: the site
   enters a pending-delete window before it is purged, and while it is there the site is
   **locked**. `PATCH` and `DELETE` on the site itself, and **every** nested site
   sub-resource — reads included: backups, backup exports, restores, restart, domains and
   their certificates, cache, CDN and CDN caching, edge rules, Shield and all its
-  sub-resources, logs, metrics, tasks, variants, SSO — return **`403`**:
+  sub-resources, logs, metrics, tasks, variants, SSO, transactional email — return **`403`**:
 
   ```json
   {
@@ -496,9 +547,12 @@ the file.
 | Topics | Reference file |
 |---|---|
 | GET /api/about, Accounts, Account Roles, API Keys, Subscriptions, Users, User Roles | [`reference/endpoints-accounts.md`](reference/endpoints-accounts.md) |
-| Sites, Sites / Backups, Sites / Backup Exports, Sites / Restores, Sites / Restart, Sites / Domains, Sites / SSO, Sites / Variants (PHP version) | [`reference/endpoints-sites.md`](reference/endpoints-sites.md) |
+| Sites, Sites / Backups, Sites / Backup Exports, Sites / Restores, Sites / Restart, Sites / Domains, Sites / SSO, Sites / Variants (PHP version), Sites / Mail (transactional email) | [`reference/endpoints-sites.md`](reference/endpoints-sites.md) |
 | Orders, Carts, Mailspace (mail hosting) | [`reference/endpoints-orders.md`](reference/endpoints-orders.md) |
 | cPanel Hosting — accounts, password, purge, sessions, domains | [`reference/endpoints-cpanel.md`](reference/endpoints-cpanel.md) |
+| Mailspace Mailboxes, Mailbox App Passwords, Mailbox Mail Rules, Vacation Responses, Purged Mailboxes, Archived Items (deleted mail) | [`reference/endpoints-mailboxes.md`](reference/endpoints-mailboxes.md) |
+| Mailspace Aliases, Groups, Mailing Lists, Masked Emails, Delivery Logs | [`reference/endpoints-mail-routing.md`](reference/endpoints-mail-routing.md) |
+| Mailspace Domains, Primary & Secondary Domain Verification, Mailspace Purge | [`reference/endpoints-mailspace.md`](reference/endpoints-mailspace.md) |
 | Domains, Domain Registration | [`reference/endpoints-domains.md`](reference/endpoints-domains.md) |
 | DNS Zones, DNS Zone Records | [`reference/endpoints-dns.md`](reference/endpoints-dns.md) |
 | Sites / CDN, Sites / Cache, Sites / Edge Rules, Sites / Logs, Sites / Metrics / CDN | [`reference/endpoints-cdn.md`](reference/endpoints-cdn.md) |

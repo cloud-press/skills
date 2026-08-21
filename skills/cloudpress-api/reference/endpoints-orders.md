@@ -367,9 +367,11 @@ declined-charge behavior:
 
 #### DELETE /api/mailspace/:id — soft-delete. Returns **`200`** (empty body).
 
-Opens the retention window; restore and purge are control-panel operations, not API
-endpoints. Idempotent — deleting an already-pending-deletion mailspace succeeds
-without changing anything.
+Opens the retention window. Idempotent — deleting an already-pending-deletion mailspace
+succeeds without changing anything. **Restore** is a control-panel operation with no API
+route. **Purge** — an immediate, permanent hard-delete that ends the retention window
+early — *is* an API endpoint: see
+[Mailspace Purge](endpoints-mailspace.md#mailspace-purge).
 
 **Codes:** `403` `mailspace_suspended`; `422` `delete_failed`; `503`
 `stalwart_unavailable`.

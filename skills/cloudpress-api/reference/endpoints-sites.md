@@ -329,6 +329,365 @@ All three write steps pass through the Bunny responder, so upstream failures sur
 
 ---
 
+### Sites / Mail (Transactional Email)
+
+**Base route:** `/api/sites/:site_id/mail` — outbound transactional email for a
+WordPress site (sender identity, DNS verification state, message log, send volume).
+The route segment is `/mail`; the upstream provider (MailChannels) surfaces only in
+error codes, never in a path.
+
+| Method | Path | Scope | Site permission |
+|---|---|---|---|
+| `GET` | `/api/sites/:site_id/mail` | `sites:read` | read |
+| `PATCH` \| `PUT` | `/api/sites/:site_id/mail/settings` | `sites:write` | edit |
+| `DELETE` | `/api/sites/:site_id/mail/suspension` | `sites:write` | **edit** (not delete) |
+| `POST` | `/api/sites/:site_id/mail/dns_check` | `sites:write` | edit |
+| `GET` | `/api/sites/:site_id/mail/logs` | `sites:read` | read |
+| `GET` | `/api/sites/:site_id/mail/metrics` | `sites:read` | read |
+
+The overview read is the base route itself — `GET /api/sites/:site_id/mail`. There is
+no `/overview` segment.
+
+**These are the same two scopes that cover ordinary site management.** There is no
+mail-specific scope: a token that already holds `sites:write` so it can rename a site
+or change its plan can also rewrite that site's **sender identity** (the `From:` local
+part and display name on every transactional message the site sends) and lift its
+outbound-mail suspension. Grant `sites:write` with that in mind; a reporting client
+needs only `sites:read`.
+
+**Three subsystem-specific failures, on top of the usual site gates** (unknown site
+**404** with no body, dunning **402** `service_suspended`, pending-delete **403**
+`pending_delete` — see [Pending-delete lock](#pending-delete-lock) — and **403**
+`{"errors":["Not Authorized"]}` when the caller lacks edit permission on a write):
+
+| Code | Status | Meaning |
+|---|---|---|
+| `mailchannels_unavailable` | **503** | `{"errors":["Transactional email is not available."],"code":"mailchannels_unavailable"}`. The platform-level integration is not configured, so the whole subsystem is dark. The gate is platform-wide: all six endpoints answer this. |
+| `mail_not_provisioned` | **422** | `{"errors":["This site has no transactional email account."],"code":"mail_not_provisioned"}`. The site never provisioned mail. |
+| `mail_not_active` | **422** | `{"errors":["This site's transactional email account is not active."],"code":"mail_not_active"}`. Mail is provisioned but not yet active, so the sub-account credential the provider needs for reads does not exist yet. |
+
+**A site with no mail account is a normal state, not a missing record — and reads and
+writes answer it differently.** Do not treat it as a `404`:
+
+- `GET .../mail` answers **`200`** with `{"mail": null}`.
+- `PATCH .../mail/settings`, `DELETE .../mail/suspension` and `POST .../mail/dns_check`
+  reject with **`422`** `mail_not_provisioned`.
+- `GET .../mail/logs` and `GET .../mail/metrics` reject with **`422`**
+  `mail_not_provisioned`, and then with **`422`** `mail_not_active` while `status` is
+  anything other than `active`. These two are the only endpoints that require an
+  active account.
+
+Gate order matters when several apply. Unknown site (**404**) → dunning (**402**) →
+pending-delete (**403**) → edit permission for `settings` and `dns_check` (**403**) →
+`mailchannels_unavailable` (**503**) → `mail_not_provisioned` (**422**) →
+`mail_not_active` (**422**) → per-endpoint validation. `DELETE .../mail/suspension` is
+the one exception: its edit-permission check runs *after* the **503**, so on a platform
+with no mail integration a read-only member sees `mailchannels_unavailable` rather than
+`Not Authorized`.
+
+#### GET .../mail — transactional email state
+
+Returns `{"mail": {...}}`, or `{"mail": null}` for a site that never provisioned mail.
+The `mail` key is always present. Every key inside `mail` is always present too — a
+missing value is `null`, never an absent key.
+
+```json
+{
+  "mail": {
+    "status": "active",
+    "configured": true,
+    "notifications_active": true,
+    "dns": {
+      "verdict": "verified",
+      "spf_verified": true, "dkim_verified": true, "lockdown_verified": true,
+      "all_verified": true, "locally_checked": false,
+      "checked_at": "2026-08-19T04:11:02Z"
+    },
+    "sender_identity": {
+      "from_email": "noreply@example.com",
+      "from_local_part": "noreply", "from_name": "my-site",
+      "mail_from_local_part": null, "mail_from_name": null,
+      "dkim_domain": "example.com"
+    },
+    "suspension": {
+      "suspended": false, "abuse": false, "system": false,
+      "reason": null, "suspended_at": null,
+      "can_self_unsuspend": false, "remaining_self_unsuspends": 2
+    },
+    "created_at": "...", "updated_at": "..."
+  }
+}
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | String | `pending`, `active` or `failed`. Only `active` satisfies the `mail_not_active` gate on logs and metrics. |
+| `configured` | Boolean | Whether a mail configuration is currently in place on the site's WordPress engine. `false` means nothing is configured on the site itself, whatever `status` says. |
+| `notifications_active` | Boolean | Whether this mail account is enrolled for lifecycle email notifications. Read-only — no endpoint here changes it. |
+| `dns.verdict` | String | `unknown`, `verified` or `failed`. **`unknown` is a hold, not a failure** — it means no provider answer is on file, or the only answer on file is a locally predicted one. Do not surface it as broken. |
+| `dns.spf_verified` `dns.dkim_verified` `dns.lockdown_verified` | Boolean | Per-record verdicts; `true` only when the provider reported that record as passing. |
+| `dns.all_verified` | Boolean | All three of the above. |
+| `dns.locally_checked` | Boolean | `true` when the verdict on file is a local prediction rather than a provider answer. This is the distinction `verdict: "unknown"` collapses. |
+| `dns.checked_at` | String (ISO 8601) \| `null` | When a provider answer was last recorded. `null` until one lands. |
+| `sender_identity.from_email` | String \| `null` | Effective `From:` address, composed as `from_local_part@dkim_domain`. **`null` until `dkim_domain` is set** — it is never composed from the site's primary domain, and the two differ while a DKIM key rotation is in flight. |
+| `sender_identity.from_local_part` | String | Effective local part, defaults applied — `noreply` when no override is stored. Never `null`. |
+| `sender_identity.from_name` | String | Effective display name, defaults applied: the stored override, else the site name, with control characters replaced by spaces, whitespace collapsed, and truncated to 255 bytes. Never `null`. |
+| `sender_identity.mail_from_local_part` `sender_identity.mail_from_name` | String \| `null` | The **stored overrides only** — `null` when the default is in force. These are the two values `PATCH .../mail/settings` writes; the `from_*` pair above is what is actually used. |
+| `sender_identity.dkim_domain` | String \| `null` | Domain whose DKIM key signs this site's mail. |
+| `suspension.suspended` | Boolean | Outbound mail is currently held. |
+| `suspension.abuse` / `suspension.system` | Boolean | Which kind of hold. `system` is a platform billing/lifecycle hold — `reason` is `Payment overdue` or `Site deleted`; `abuse` is anything else. Both are `false` when not suspended. |
+| `suspension.reason` | String \| `null` | Human-readable hold reason. |
+| `suspension.suspended_at` | String (ISO 8601) \| `null` | |
+| `suspension.can_self_unsuspend` | Boolean | Whether `DELETE .../mail/suspension` would be accepted right now. **Check this before calling it** — see that endpoint for the four cases that make it `false`. |
+| `suspension.remaining_self_unsuspends` | Integer | Self-lifts left in the current 30-day allowance window: `2` once the window has lapsed, otherwise `2` minus the number used, clamped to `0..2`. |
+| `created_at` / `updated_at` | String (ISO 8601) | |
+
+The response never carries the sub-account's API key, SMTP password or configuration
+digest — there is no field for them.
+
+```bash
+curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
+  https://my.cloudpress.com/api/sites/$SITE_ID/mail
+```
+
+#### PATCH .../mail/settings — sender identity
+
+`PATCH` or `PUT`. Writes the two sender-identity overrides. **Flat params — no wrapper
+key.** Returns **`200`** with the same `{"mail": {...}}` object as `GET .../mail`.
+
+```json
+{ "mail_from_local_part": "hello", "mail_from_name": "Acme Support" }
+```
+
+| Param | Type | Required | Notes |
+|---|---|---|---|
+| `mail_from_local_part` | String \| `null` | No | The part before the `@`. Must match `\A[A-Za-z0-9]([A-Za-z0-9._%+-]*[A-Za-z0-9])?\z` (alphanumeric at both ends), contain no consecutive dots, and be at most **64 bytes**. Blank or `null` clears the override and restores the default `noreply`. |
+| `mail_from_name` | String \| `null` | No | Display name. No control characters; at most **255 bytes** (bytes, not characters — a multi-byte name hits the cap sooner). Blank or `null` clears the override, so `from_name` falls back to the site name. |
+
+Only these two keys are read; anything else in the body is ignored. Both are also
+**used**, not merely permitted — each supplied key is written. Omitting a key leaves
+that override unchanged, so this is a partial update: send `""` or `null` explicitly to
+clear one.
+
+**Saving is decoupled from pushing.** The values persist even when DNS is unverified,
+and this action makes no upstream call — a background reconciliation pushes them.
+So a `200` here means *stored*, not *live at the provider*: re-read `GET .../mail` and
+watch `configured` / `sender_identity.from_email` to see the change take effect.
+
+- **`422`** `{"errors":[...],"code":"invalid_sender_identity"}` — validation rejected the
+  values. `errors` carries human-readable English messages.
+- **`422`** `mail_not_provisioned`, **`403`** `Not Authorized` without edit permission.
+
+```bash
+curl -X PATCH -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
+  -H "Content-Type: application/json" \
+  -d '{"mail_from_local_part":"hello","mail_from_name":"Acme Support"}' \
+  https://my.cloudpress.com/api/sites/$SITE_ID/mail/settings
+```
+
+#### DELETE .../mail/suspension — lift an outbound-mail hold
+
+**This endpoint lifts a suspension; it does not create one and deletes nothing else.**
+The resource being deleted is the *suspension*. On success it clears the hold,
+reactivates the sub-account with the provider, schedules a background reconciliation,
+and returns **`200`** with the
+same `{"mail": {...}}` object as `GET .../mail` (re-read from the refreshed record, so
+`suspension.suspended` is already `false` in the response).
+
+It requires **edit** permission, not delete permission — the same permission the
+control panel requires to lift a hold. Scope is `sites:write`.
+
+Refused with **`403`** `{"errors":["This suspension cannot be lifted from here."],"code":"unsuspend_not_allowed"}`
+in four cases: the account is not suspended at all; the hold is a platform
+billing/lifecycle hold (`suspension.system` is `true`); an abuse verdict is parked
+awaiting an existing hold's release; or the self-lift allowance for the current 30-day
+window is spent. Check `suspension.can_self_unsuspend` on `GET .../mail` first — it is
+the authoritative signal, and the parked-verdict case is **not** visible in any other
+response field, so a `false` there cannot always be explained from the rest of the
+payload.
+
+If the provider refuses the reactivation, the response is **`422`**
+`{"errors":["Could not lift the suspension. Please try again later."],"code":"unsuspend_failed"}`
+and the hold stands. Also **`422`** `mail_not_provisioned`.
+
+#### POST .../mail/dns_check — queue a DNS re-check
+
+Queues a re-check of the site's mail DNS records (SPF, DKIM, domain lockdown) instead
+of waiting for the scheduled sweep. Takes no parameters. Returns **`202`**:
+
+```json
+{ "status": "queued" }
+```
+
+`status` is the literal string `queued` — it is not a task id and there is nothing to
+poll on this endpoint. Read the verdict from `GET .../mail`: `dns.checked_at` advances
+and `dns.verdict` / the three `*_verified` flags are rewritten when the check lands. If
+the provider check itself fails, nothing is written, so `checked_at` may not advance at
+all — treat an unchanged `checked_at` as "no answer yet", not as a failure.
+
+**Rate limited to one accepted check per site per 5 minutes**, returning **`429`**
+`{"errors":["A DNS check for this site ran within the last 5 minutes."],"code":"rate_limited"}`.
+The window opens on the accepted request. The limiter is shared with the control
+panel's own re-check button: a check triggered there blocks this endpoint for the rest
+of the window and vice versa, so the API cannot be used to bypass it.
+
+Also **`422`** `mail_not_provisioned`, **`403`** `Not Authorized` without edit
+permission.
+
+#### GET .../mail/logs — outbound message log
+
+Searches the site's outbound message log at the provider. Requires an **active** mail
+account (**`422`** `mail_not_active` otherwise). Scope `sites:read`.
+
+| Param | Type | Required | Notes |
+|---|---|---|---|
+| `rcpt` | String | No | Recipient match. Blank/absent values are dropped from the query rather than sent as empty. |
+| `sender` | String | No | Sender match. |
+| `subject` | String | No | Subject match. |
+| `start_date` | String | No | `YYYY-MM-DD`. Expanded to `<date>T00:00:00Z` before it is sent upstream. |
+| `end_date` | String | No | `YYYY-MM-DD`. Expanded to `<date>T23:59:59Z`. |
+| `delivered` | String | No | `Y` or `N` (case-insensitive). `N` is the failures-only view. **Any other value is silently ignored** — the filter is simply not applied, so a typo returns everything rather than an error. |
+| `start_at` | Integer | No | Page cursor (offset), **clamped to `0..10000`**. |
+
+The three text fields are separate named params — there is no `search_field`/`query`
+pair on this endpoint. There is **no page-size parameter**: the page size is fixed
+server-side, and paging advances via `start_at`.
+
+**The date range is not validated locally.** Whatever you send is expanded and forwarded
+to the provider as-is: an inverted range (`start_date` after `end_date`), or a value that
+is not a date at all, is not rejected here. The observable outcome is therefore whatever
+the provider does with it — either a normal `200` with `total: 0`, or, if the provider
+refuses the query, **`502`** `{"errors":["Could not fetch logs from MailChannels."],"code":"log_search_failed"}`.
+Validate ranges client-side.
+
+```json
+{
+  "messages": [
+    { "sender": "noreply@example.com", "rcpt": "customer@example.com",
+      "subject": "Your receipt", "delivered": true,
+      "rspcode": "<smtp-code>", "rspmsg": "...",
+      "spam_disposition": null, "timestamp": "..." }
+  ],
+  "total": 412, "start_at": 0, "page_count": 50,
+  "next_start_at": 50, "prev_start_at": null
+}
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `messages` | `Array<Object>` | Each element carries exactly these eight keys, always present; a value the provider did not supply is `null`. |
+| `messages[].sender` `messages[].rcpt` `messages[].subject` | String \| `null` | |
+| `messages[].delivered` | Boolean \| String \| `null` | **The provider's value, passed through unchanged — it arrives as either a boolean or the strings `"true"`/`"false"`, and is `null` when absent.** Handle all three; do not assume a boolean. Note the asymmetry with the request: the *filter* is `Y`/`N`, the *field* is not. |
+| `messages[].rspcode` | String \| `null` | SMTP response code. The leading digit is the classification used elsewhere in this API: `2` delivered, `4` or `5` failed, `5` permanently rejected. |
+| `messages[].rspmsg` | String \| `null` | SMTP response text. |
+| `messages[].spam_disposition` | String \| `null` | Provider-supplied, **unfiltered** — this surface does not suppress no-op values, so expect placeholder-ish values here as well as real dispositions. |
+| `messages[].timestamp` | String \| `null` | |
+| `total` | Integer | Matching messages upstream, before this endpoint's own filtering (below). |
+| `start_at` | Integer | The **effective** (clamped) offset of this page. Compare it against what you sent: past `10000` it will differ, and further paging is not possible. |
+| `page_count` | Integer | The **raw** page size upstream returned, before filtering. Paging advances by this, so it — not `messages.length` — is what a "showing X–Y of N" footer must count. |
+| `next_start_at` | Integer \| `null` | Cursor for the next page; `null` on the last page. |
+| `prev_start_at` | Integer \| `null` | Cursor for the previous page; `null` on the first. |
+
+**`messages.length` can be smaller than `page_count`, and a page can even come back
+empty while `next_start_at` is non-`null`.** Intermediate relay/queue-acceptance entries
+and internal placeholder rows are dropped from `messages` after the page is counted.
+Drive pagination from `next_start_at`, never from `messages.length`.
+
+```bash
+curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
+  "https://my.cloudpress.com/api/sites/$SITE_ID/mail/logs?delivered=N&start_date=2026-08-01&end_date=2026-08-19"
+```
+
+#### GET .../mail/metrics — send volume, engagement and quota
+
+Requires an **active** mail account (**`422`** `mail_not_active` otherwise). Scope
+`sites:read`.
+
+| Param | Type | Required | Notes |
+|---|---|---|---|
+| `days` | Integer | No | Lookback window, default `30`. Parsed **base 10** (`010` is ten days, not eight) with surrounding whitespace stripped. A **numeric** value out of range is clamped to `1..90`. A present-but-unparseable value (`days=abc`, `days=0x1e`) is **refused with `400`** and code `invalid_days` rather than coerced — it does not silently answer a one-day window. |
+
+Read the effective window back from the response's `days`, which is the clamped value.
+
+```json
+{
+  "days": 30,
+  "volume": {
+    "processed": { "2026-07-21": 12, "2026-07-22": 0 },
+    "delivered": { "2026-07-21": 11, "2026-07-22": 0 },
+    "dropped":   { "2026-07-21": 1,  "2026-07-22": 0 },
+    "bounced":   { "2026-07-21": 1,  "2026-07-22": 0 }
+  },
+  "engagement": { "opens": { "2026-07-21": 4 }, "clicks": { "2026-07-21": 1 } },
+  "usage": {
+    "period_start": "...", "period_end": "...",
+    "sent": 812, "limit": 2500,
+    "usage_pct": 32, "cycle_pct": 60, "projected": 1353, "projected_pct": 54
+  }
+}
+```
+
+The `volume` block above is abridged: each of its four series carries **one key per
+date in the window** — 30 keys at the default.
+
+| Field | Type / unit | Notes |
+|---|---|---|
+| `days` | Integer (days) | Effective window after clamping to `1..90`. |
+| `volume.processed` `volume.delivered` `volume.dropped` `volume.bounced` | Object: `YYYY-MM-DD` → Integer (delivery **attempts**) | All four keys always present. Each is **zero-filled for every date in the window**, so the key set is exactly `days` dates ending on the current date — a quiet day is `0`, not a missing key. An empty object `{}` appears only if the whole series could not be built. Series meanings below. |
+| `engagement.opens` `engagement.clicks` | Object: `YYYY-MM-DD` → Integer | Both keys always present, `{}` when the provider returned nothing. **Not zero-filled** — unlike `volume`, only dates the provider actually reported appear, so a missing date means "not reported", and the two blocks do not share a key set. |
+| `usage` | Object \| `null` | **`null`** when the provider returned no usage figure for the period. The key is always present. |
+| `usage.period_start` `usage.period_end` | String (ISO 8601) | The current cycle, anchored on the date the site's mail account was provisioned and advancing in whole months — **not** the account's invoice period. |
+| `usage.sent` | Integer (messages) | Provider-reported sends in the current period. |
+| `usage.limit` | Integer (messages) | The site's configured send allowance for the period; `0` when none is set. Read it from the response — it is not derivable from the plan name. |
+| `usage.usage_pct` | Integer (whole percent) | `sent` as a percentage of `limit`, rounded. `0` when `limit` is `0`. **Not capped — it can exceed 100.** |
+| `usage.cycle_pct` | Integer (whole percent) | How far through the cycle the current time is, rounded, `0..100`. |
+| `usage.projected` | Integer (messages) | End-of-cycle projection at the current daily rate, rounded. `0` for the first day of a cycle, before a full day has elapsed. |
+| `usage.projected_pct` | Integer (whole percent) | `projected` as a percentage of `limit`, rounded and **capped at 100**. `0` when `limit` is `0`. Note the asymmetry with `usage_pct`, which is not capped. |
+
+The four `volume` series:
+
+- `processed` — every attempt counted for that date.
+- `delivered` — the attempt's `delivered` flag was `true` (or the string `"true"`); when
+  that flag is absent or unrecognised, an `rspcode` starting with `2` counts as delivered.
+- `dropped` — the mirror image: `delivered` was `false`/`"false"`, or, absent that flag,
+  the `rspcode` starts with `4` or `5`. `4xx` deferrals and `5xx` rejections alike.
+- `bounced` — the subset of `dropped` whose `rspcode` starts with `5`. A failure carrying
+  no response code at all raises `dropped` only, never `bounced`.
+
+**`dropped` and `bounced` are nested, not additive.** `dropped` ⊇ `bounced`; adding them
+double-counts every permanent rejection. `bounced` counts only `5xx` responses — a `4xx`
+deferral raises `dropped` alone.
+
+**Counts are per delivery attempt, not per message.** The log is not collapsed by
+message, so a message deferred twice and then delivered contributes `2` to `dropped`
+and `1` to `delivered`, and `processed` counts attempts too. Intermediate
+relay/queue-acceptance entries are excluded.
+
+**`volume` is derived from a bounded walk of the message log — at most 10 pages of 50
+entries.** A site sending more than roughly 500 attempts inside the window will see
+**truncated** volume counts; the series is not a complete aggregate for high-volume
+sites. `engagement` comes from a separate provider metrics call and is not subject to
+that cap, so the two blocks can disagree. `usage.sent` is the provider's own
+period counter and is likewise independent of the walk — trust it over
+`sum(volume.processed)` for quota questions.
+
+Each call makes several upstream round trips (the log walk plus two provider reads) and
+nothing is cached. **Poll it sparingly** — it is not a cheap endpoint.
+
+**An upstream failure degrades silently instead of erroring.** This endpoint has no
+equivalent of the log endpoint's `log_search_failed`: if the provider refuses or is
+unreachable, the response is still **`200`** — the `volume` series come back
+zero-filled, `engagement` comes back as `{}` objects, and `usage` comes back `null`. A
+quiet site and an upstream outage are indistinguishable from this response alone; if
+that matters, corroborate with `GET .../mail/logs`, which does surface a **`502`**.
+
+```bash
+curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
+  "https://my.cloudpress.com/api/sites/$SITE_ID/mail/metrics?days=7"
+```
+
+---
+
 ### Sites / SSO
 
 **Base route:** `/api/sites/:site_id/sso` — **OAuth-blocked** (session/API-key only).
