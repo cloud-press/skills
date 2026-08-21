@@ -19,8 +19,8 @@ Sending it is harmless.
 
 | Scope | Actions |
 |---|---|
-| `mailspace:read` | domains index, domains show, `GET .../domains/dns`, `GET .../domains/:name/verification`, `GET .../domain_verification` |
-| `mailspace:write` | domains create/update/destroy, `POST .../domains/dns_check`, `POST`+`DELETE .../domains/:name/verification`, `POST`+`DELETE .../domain_verification`, `POST .../purge` |
+| `mailspace:read` | domains index, domains show, `GET .../domains/dns`, `GET .../domains/:domain_name/verification`, `GET .../domain_verification` |
+| `mailspace:write` | domains create/update/destroy, `POST .../domains/dns_check`, `POST`+`DELETE .../domains/:domain_name/verification`, `POST`+`DELETE .../domain_verification`, `POST .../purge` |
 
 None of these endpoints is OAuth-blocked — there is no `401 user_required` on this
 chain. A credential with no user attached still passes every read; the writes fail
@@ -255,7 +255,7 @@ request.
 
 | Param | Type | Required | Notes |
 |-------|------|----------|-------|
-| `description` | String | No | **Omitting it clears the description**, it does not preserve the current value — the parameter is written through as an empty string. Always send the full intended value. |
+| `description` | String | No | **Omitting it clears the description**, it does not preserve the current value. A blank is sent upstream as a null, not as an empty string, so the field reads back as `null` rather than `""`. Always send the full intended value. |
 
 Only a **served** domain can be patched. Returns **`200`** with the served-domain shape.
 The name cannot be changed here; there is no rename.
@@ -278,7 +278,7 @@ Endpoint-specific codes:
 |---|---|---|
 | **404** | `unknown_domain` | |
 | **409** | `primary_domain` | `{"errors":["The primary domain can't be deleted."],"code":"primary_domain"}` — the primary is the mailspace's identity and goes away only with the mailspace. |
-| **409** | `domain_pending_verification` | The domain is parked. Cancel it with `DELETE .../domains/:name/verification` instead. |
+| **409** | `domain_pending_verification` | The domain is parked. Cancel it with `DELETE .../domains/:domain_name/verification` instead. |
 | **422** | `domain_delete_failed` | Includes the "still in use" refusal: the message names the counts blocking it, across mailboxes, groups and mailing lists — e.g. `"Can't delete third.example — it still has 2 mailboxes and 1 group. Delete those first, then remove the domain."` Delete those objects first. |
 
 The two-meaning **503** described under show applies here too.
@@ -501,10 +501,16 @@ Endpoint-specific codes — the two failure modes are deliberately distinct:
 | **422** | `verification_failed` | The TXT record was not visible. The message distinguishes "not found yet — DNS changes can take a few minutes to propagate" from "we couldn't complete the DNS lookup" and from "no verification token has been issued for this domain". Retry after DNS propagates. |
 | **422** | `domain_create_failed` | Ownership **was** proven and stands — the mail-server create was refused. The pending row survives with `verified: true`; retry the same call. |
 
-Calling this on a row that is already verified skips straight to the create, so it is
-the retry path for `domain_create_failed`. It is also idempotent against a race with the
-unattended sweep: a domain the sweep already created is reported as success and the
-pending row is cleaned up.
+**This endpoint re-reads the TXT record on every call, including for a row that is
+already verified — it does not skip ahead to the create.** That differs from the
+primary-domain flow, which does skip a proven lookup. So **leave the TXT record published
+until the domain is actually serving**: if you tear it down after seeing `verified: true`
+and then retry a `domain_create_failed`, every retry answers **422** `verification_failed`
+instead, and there is no path off that state, because the attempt counter is only reset
+*after* the lookup succeeds. Re-publishing the record is the only way back.
+
+It is idempotent against a race with the unattended sweep: a domain the sweep already
+created is reported as success and the pending row is cleaned up.
 
 #### DELETE .../domains/:domain_name/verification — abandon the domain
 
@@ -596,10 +602,16 @@ Endpoint-specific codes: **409** `already_provisioned`; **422** `verification_fa
 
 #### DELETE .../domain_verification — cancel the purchase
 
-Returns **`200`** with an empty body. **Irreversible, and it moves money:** the mailspace
-record is destroyed, its dormant subscription seat is released so nothing renews, and
-the full prepaid first term is credited back to the workspace as a balance credit note.
-There is no undo and no soft-delete window — re-buying is a fresh purchase.
+Returns **`200`** with an empty body. **Irreversible:** the mailspace record is
+destroyed, and there is no undo and no soft-delete window — re-buying is a fresh purchase.
+
+**The money half is conditional.** Only when the originating order was actually charged
+is the full prepaid first term credited back as a balance credit note and the dormant
+subscription seat released. An uncharged order — a zero-total one, say — is simply
+dropped: no credit note, and no seat to release. Do not block a reconciliation waiting
+for a credit that was never owed. If the credit itself fails, the mailspace is
+deliberately **left in place** rather than deleted, and the call answers **422**
+`cancel_failed` — so the customer never loses both the mailspace and the money.
 
 This is available only before provisioning. Once `state` is `provisioned`, cancel through
 [`DELETE /api/mailspace/:id`](endpoints-orders.md#mailspace) instead, which is a

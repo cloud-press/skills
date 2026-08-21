@@ -199,8 +199,11 @@ The list fields above, plus:
 **Three quiet degradations, all answering 200.** Each mail-server read behind this
 payload is tolerant, so a read that fails contributes a default rather than an error:
 
-- `display_name` → `""`, `quota_mb` → `0`, `used_mb` → `0`, `allowed_ips` → `[]`, and
-  `stalwart_id` → `null` when the principal read fails.
+- `display_name` → `""`, `quota_mb` → `0`, `used_mb` → `0`, `allowed_ips` → `[]` when the
+  principal read fails. **`stalwart_id` does not degrade** — it is taken from the local
+  record first and only falls back to the mail server's value, so a failed read leaves it
+  intact. A `null` `stalwart_id` means the local record was never stamped, **not** that
+  this payload is degraded; do not use it as a retry sentinel.
 - `aliases`, `groups`, `lists`, `app_passwords` → `[]` when their own reads fail.
 - `two_factor.enabled` → `false` when that read fails.
 
@@ -273,9 +276,12 @@ differs per field, and two of them are traps:
 | `lists` | `Array<String>` | `[]` unsubscribes from every list. |
 | `allowed_ips` | `Array<String>` or String | `[]` / `""` clears the sign-in IP restriction. |
 
-`status: "pending_deletion"` is **refused** (**422** `update_failed`) — scheduling a
-deletion goes through `DELETE`, which suspends the mailbox upstream and starts the
-retention clock together. Any other unrecognized status is refused the same way.
+`status: "pending_deletion"` is **refused** (**422** `update_failed`) **only when the
+mailbox is not already pending deletion** — scheduling a deletion goes through `DELETE`,
+which suspends the mailbox upstream and starts the retention clock together. Re-sending
+the value against an already-scheduled mailbox is **accepted** (**200**) and changes
+nothing, so echoing a mailbox's own `status` back on `PATCH` is safe. Any other
+unrecognized status is refused with **422** `update_failed`.
 
 **`status: "active"` on a `pending_deletion` mailbox is a second restore path.** It
 reactivates the mailbox upstream and clears `scheduled_deletion_at`, and it is subject
@@ -531,15 +537,19 @@ between your read and your write is caught too.
 | `conditions[].field` | String | See the vocabulary below. |
 | `conditions[].comparator` | String | Valid set depends on `field`. |
 | `conditions[].values` | `Array<String>` | Several values in **one** condition are OR'd together, whatever `match_type` says. |
-| `conditions[].header_name` | String / null | **Always present**, `null` unless the condition names a custom header. |
+| `conditions[].header_name` | String / null | **Always present.** `null` when the stored condition carries no header name. It is **not** gated on `field` — a `header_name` sent alongside any valid field is retained and echoed back non-null. |
 | `actions[].type` | String | See below. |
 | `actions[].value` | String / null | **Always present**, `null` for an action that takes no value. |
 
 **Condition vocabulary.** Fields accepted on a write: `from`, `to`, `cc`, `subject`,
 `header`, `body`, `size`, `attachment`. Anything else is **400** `invalid_rule`. Only
 `from`, `to`, `cc`, `subject` and `body` are **writable** — a rule using `header`, `size`
-or `attachment` round-trips and can be toggled, moved or deleted, but creating or
-editing one is **422** `unsupported_rule`.
+or `attachment` round-trips and can be toggled, moved or deleted. **Two different codes
+refuse a write, and which one you get depends on where the non-editable field is.**
+Submitting one on create, or on an update of an otherwise editable rule, is **422**
+`unsupported_rule`. Updating a rule that is *already stored* with a non-editable field is
+**409** `rule_not_editable` — that check runs first, so the **422** is never reached on
+that path.
 
 | Field | Comparators |
 |---|---|
@@ -584,7 +594,7 @@ Appended to the **end** of the list, so it evaluates after every existing rule.
 | `conditions` | `Array<Object>` | Yes in practice | `{field, comparator, values, header_name}`; `values` may be sent as a single `value` String instead. An empty list → **422** `invalid_rule`. |
 | `actions` | `Array<Object>` | Yes in practice | `{type, value}`. An empty list → **422** `invalid_rule`. |
 
-Keys other than these seven are dropped, in `conditions` and `actions` elements too.
+Keys other than these six are dropped, in `conditions` and `actions` elements too.
 Each condition on a writable field needs at least one non-blank value, or the rule
 compiles into a filter that matches nothing — refused with **422** `invalid_rule` rather
 than saved.
@@ -837,11 +847,21 @@ the mail is already gone. A restore this endpoint cannot honour is never offered
 
 **That cross-check is strict, and this is the one index in this file that does not
 degrade to an empty 200.** When the mail server cannot be asked, it answers **503**
-`purged_mailboxes_unavailable`, not `[]` — because here an empty list is a positive
-assertion that the mail is gone, and a client acting on it drops the last trace of a
-mailbox the server would still restore. Retryable.
+`purged_mailboxes_unavailable`, not `[]`. A degraded read cannot hide inside an empty
+array here.
 
-Costs one JMAP round trip, and none at all when there are no snapshots to check.
+**But an empty list is still not proof, and this is the one caveat to take seriously on
+this endpoint.** The underlying cross-check reads the mail server's pending-erase tasks
+with a **server-wide cap of 500 rows, applied before this mailspace's tasks are selected
+out of the result** — there is no total count and no truncation flag, so nothing in the
+response says the cap was hit. On a server holding more than 500 pending account erases,
+a recoverable mailbox's task can fall outside the window and its snapshot is silently
+omitted from an otherwise healthy **200**. So: treat a listed snapshot as real, and treat
+an empty list as "nothing found", **not** as "the mail is gone". Do not drop your own last
+record of a mailbox on the strength of it.
+
+Costs two JMAP round trips when there are snapshots to resolve — the erase tasks, then
+the domain lookup that names them — and none at all when there is nothing to check.
 
 **Codes:** **503** `purged_mailboxes_unavailable`.
 
@@ -872,6 +892,13 @@ memberships are replayed from the snapshot. A quota that no longer fits the pack
 **clamped** to the package's pool rather than refused. A group or list that has since
 been deleted is **skipped**, and the restore still succeeds.
 
+**A `200` is not proof the mailbox came back whole.** The alias replay is a tolerant
+full-replace: an alias whose domain no longer resolves is **silently dropped** and the
+write still reports success. Group and list membership degrade the same way. Read the
+mailbox back with `GET .../mailboxes/:id` and compare against what you expected before
+telling anyone the recovery is complete — mail to a dropped alias simply bounces, with
+nothing in this response to hint at it.
+
 **Gate order matters.** The expiry check runs before the password check, so an expired
 snapshot sent with no password answers **409** `not_recoverable`, not **400**.
 
@@ -891,6 +918,13 @@ right move on anything that looks transient. The exception: when the pre-flight 
 succeeds and reports the mail server is **no longer holding** the account, the snapshot
 is **deleted** and this same **422** is returned; a retry then answers **404**
 `unknown_purged_mailbox`. Distinguish by re-reading the index, not by retrying blindly.
+
+**Second exception, and it never clears: account recovery is an Enterprise capability
+upstream.** On a deployment without it the mail server refuses every attempt, and that
+refusal surfaces as this same **422** `restore_failed`. Bound your retries — an
+indefinite loop on this code will never succeed there. If a restore fails identically
+several times with the snapshot still listed in the index, stop and escalate rather than
+continuing to poll.
 
 ```bash
 curl -X PATCH -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
@@ -994,8 +1028,14 @@ never "restored"**, and returns **200** rather than a 202.
 
 ```json
 { "status": "restore_queued",
-  "archived_item": { "id": "ai-42", "status": "requestRestore", "…": "…" } }
+  "archived_item": { "id": "ai-42", "status": "archived", "…": "…" } }
 ```
+
+**Read the top-level `status`, not the nested one.** The `archived_item` block is the
+copy captured *before* the trigger was sent, so on a **first** restore its `status` still
+reads `archived` even though the request was accepted. It reads `requestRestore` only on
+a second restore of the same item. A client that confirms off the nested field will
+conclude a successful restore was refused.
 
 **What to poll:** the item's own `status` reads back as `requestRestore` until the
 server picks it up. When it completes, the message reappears in the mailbox **under a

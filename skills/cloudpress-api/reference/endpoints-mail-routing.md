@@ -204,8 +204,12 @@ anything else answers **`404`** `unknown_group` — the identical answer an id t
 not exist gets, so the endpoint cannot be used to probe ids elsewhere on the mail
 server. That check fails closed: a read failure on the lookup is also a `404`.
 
-A group may contain **only mailboxes hosted in this mailspace**. For an outside
-address, use a mailing list.
+A group may contain **any address that resolves to a principal in this mailspace** —
+the pre-write guard rejects a member only when the address does not resolve at all, and
+it does **not** filter by kind. In practice that means mailboxes, but another group's
+address resolves too and is written rather than refused, so `members` can hand you back
+an address that is not a mailbox. For an address outside this mailspace, use a mailing
+list.
 
 #### GET /api/mailspace/:mailspace_id/groups — list groups
 
@@ -262,18 +266,26 @@ The index fields plus:
 
 | Field | Type | Notes |
 |---|---|---|
-| `members` | `Array<String>` | Mailbox addresses in this mailspace. |
+| `members` | `Array<String>` | Addresses that resolve in this mailspace — normally mailboxes, but not guaranteed to be (see above). |
 | `member_count` | Integer | Here this is `members.length`. On the index it comes from a separate tenant-wide tally, so the two are computed differently and can disagree when the index's cap bites. |
 
 **Codes:** **`404`** `unknown_group`, **`503`** `group_members_unavailable`.
 
-The member read is strict: `[]` in a `200` body means "we asked, and the group is
-empty". It never stands in for a failed read, because this endpoint invites a
-read-modify-write and a bogus `[]` PATCHed back would evict every member for real.
+The member read **on this endpoint** is strict: `[]` in a `200` body means "we asked,
+and the group is empty". It never stands in for a failed read, because this endpoint
+invites a read-modify-write and a bogus `[]` PATCHed back would evict every member for
+real. **`PATCH` is strict too — but `POST` is not.** See the create endpoint below.
 
 #### POST /api/mailspace/:mailspace_id/groups — create a group
 
-Scope `mailspace:write`. Returns **`201`** with the same body as show.
+Scope `mailspace:write`. Returns **`201`** with the same body shape as show — but
+**not with show's strictness.** The create's member read-back is **tolerant**: if the
+mail server blips after the group has already been created, the response is still a
+**`201`**, with a real non-null `id` and `members: []` / `member_count: 0` for a group
+that genuinely has members. **Do not reconcile off the `201` body, and never `PATCH` it
+straight back** — an explicit `members: []` is honoured and would evict every member for
+real. Re-read with `GET .../groups/:stalwart_id`, which answers **`503`** rather than
+lying, and treat that as the authoritative membership.
 
 ```json
 { "name": "Sales team", "email": "sales", "domain": "example.com",
@@ -682,7 +694,8 @@ The `source` field on each row tells you which half you are looking at.
 mailspace to another drains through the local queue and so classifies as incoming, but
 it is genuinely both directions — so **the same row appears under both `incoming` and
 `outgoing`**, carrying `internal: true`. Do not sum the two arrays to count messages,
-and de-duplicate on `id` if you merge them.
+and de-duplicate on `id` if you merge them — but see the `id` caveat in the field table
+below before keying on it.
 
 **Degradation is silent.** An unreachable or erroring mail server yields empty arrays
 and a **`200`**, not a `5xx` — the readers swallow and log. Empty is not proof of a
@@ -718,7 +731,7 @@ curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" \
 
 | Field | Type | Notes |
 |---|---|---|
-| `id` | String | The upstream trace id — an opaque string. |
+| `id` | String \| `null` | The upstream trace id — an opaque string, passed through unguarded. **It can be `null`**: a trace that arrives without an id renders as `null` here. Guard for that before using it as a merge key, or several unrelated traces collapse into one bucket. (The `id` on `queue` and `issues` rows *is* guaranteed non-null — that guarantee does not extend to these two arrays.) |
 | `timestamp` | String | |
 | `from` | String | Envelope sender. |
 | `to` | String | Recipients as one comma-joined string, **scrubbed** — see below. |

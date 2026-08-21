@@ -428,7 +428,7 @@ missing value is `null`, never an absent key.
 | `dns.spf_verified` `dns.dkim_verified` `dns.lockdown_verified` | Boolean | Per-record verdicts; `true` only when the provider reported that record as passing. |
 | `dns.all_verified` | Boolean | All three of the above. |
 | `dns.locally_checked` | Boolean | `true` when the verdict on file is a local prediction rather than a provider answer. This is the distinction `verdict: "unknown"` collapses. |
-| `dns.checked_at` | String (ISO 8601) \| `null` | When a provider answer was last recorded. `null` until one lands. |
+| `dns.checked_at` | String (ISO 8601) \| `null` | When the verdict on file was last stamped — **not** evidence a provider answered. Provisioning and a primary-domain promotion also stamp it, from a purely local prediction, and one path stamps it even when no verdict was resolved at all. **Do not read a non-null `checked_at` as "the provider has checked"** — use `dns.locally_checked` above, which is the field that actually separates the two. |
 | `sender_identity.from_email` | String \| `null` | Effective `From:` address, composed as `from_local_part@dkim_domain`. **`null` until `dkim_domain` is set** — it is never composed from the site's primary domain, and the two differ while a DKIM key rotation is in flight. |
 | `sender_identity.from_local_part` | String | Effective local part, defaults applied — `noreply` when no override is stored. Never `null`. |
 | `sender_identity.from_name` | String | Effective display name, defaults applied: the stored override, else the site name, with control characters replaced by spaces, whitespace collapsed, and truncated to 255 bytes. Never `null`. |
