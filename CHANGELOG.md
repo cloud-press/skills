@@ -8,22 +8,38 @@ which CloudPress platform release its API reference describes; that is recorded
 separately, near the top of `skills/cloudpress-api/SKILL.md`, and is called out
 in each entry below.
 
-## [2026.8.2] - 2026-08-20
+## [2026.8.1] - 2026-08-20
 
-Adds the **mail management API** — everything inside a Mailspace, plus a WordPress
-site's transactional email — and corrects several cross-cutting claims in `SKILL.md`
-that the new surface falsified.
+Adds three product surfaces to the reference — **cPanel hosting**, **Mailspace mail
+hosting** (buying one *and* managing everything inside it), and a WordPress site's
+**transactional email** — plus backup exports, and corrects reference content that
+shipped in 2026.8.0.
 
 **API reference verified against CloudPress platform release 2026.08.01.**
 
-> Still the same platform release as 2026.8.1, which is **not yet live**. That is not a
-> no-op: roughly 67 endpoints landed *inside* 2026.08.01 after the previous release was
-> cut, so the old stamp was already claiming coverage the file did not have.
+> This release documents platform release 2026.08.01, which is **not yet live**. The
+> cPanel, Mailspace and transactional-email endpoints, the three new OAuth scopes, and
+> the `missing_account` and `domain_availability_unknown` error codes all ship with it.
+> Everything else below is already in production.
+>
+> Nothing was published between 2026.8.0 and this release, so if you are upgrading, you
+> are getting all of the below in one step.
 
 ### Added
 
+- **cPanel hosting** (`reference/endpoints-cpanel.md`, new). Account list/show,
+  ordering, package resizes, cancellation, immediate purge, control-panel
+  password changes, one-time control-panel login sessions, and per-account domain
+  management (aliases, subdomains, add-on domains) with the per-kind usage and
+  limit counters. Includes the availability gate (`cpanel_not_enabled`), the
+  full error-code table per endpoint, the 500-account listing ceiling, and the
+  role each operation requires — evaluated on the *owning* account, not on
+  `X-Auth-Account`.
+- **Mailspace mail hosting** (`reference/endpoints-orders.md`). Purchase, resize,
+  soft-delete, the domain-ownership TXT verification block, and the hold
+  semantics that edit access does not override.
 - **Mailspace mail management** — three new reference files, ~61 endpoints, all on the
-  existing `mailspace:read` / `mailspace:write` scopes:
+  `mailspace:read` / `mailspace:write` scopes above:
   - `reference/endpoints-mailboxes.md` — mailboxes (keyed by guid, not address),
     app passwords, mail rules (including `toggle`, `move` and `adopt`), vacation
     responses, purged-mailbox recovery, and archived deleted mail. Covers the
@@ -44,89 +60,38 @@ that the new surface falsified.
   `/api/sites/:site_id/mail`. Two behaviours that the HTTP verb actively misleads on:
   the suspension endpoint is a `DELETE` that **lifts** a hold, and the overview mounts at
   `/mail` with no `/overview` segment.
-- **The full gate chain for anything nested under `/api/mailspace/:id`** — the order,
-  the code for each, and which ones are decided on the HTTP verb rather than the action
-  name. Plus the two deliberate exceptions: purge does not apply `pending_delete`
-  (soft-deleted is its precondition) and primary-domain verification does not apply
-  `not_provisioned`.
-
-### Changed
-
-- **The `mailspace` scope descriptions were materially wrong and are rewritten.** They
-  read "Mailspace list/show" and "Mailspace purchase/resize/delete". Those two scopes now
-  reach mail itself: `mailspace:read` reads delivery logs and **downloads raw archived
-  messages**, and `mailspace:write` reaches mailbox force-delete and the immediate purge
-  of a soft-deleted mailspace. There is no narrower mail scope to request instead. If you
-  have granted either scope to a third-party client on the old description, re-read it.
-- **`mailspace_suspended` is not verb-gated** — a staff-blocked or dunning-held mailspace
-  refuses **reads as well as writes**, despite an error message that says "cannot be
-  modified". `not_authorized` and `pending_delete` *are* verb-gated. Don't generalise from
-  one to the next.
-- **`503 stalwart_unavailable` is not write-only.** It was documented as applying to
-  Mailspace writes; it runs before the mailspace is even looked up, so it hits every
-  nested endpoint including reads.
-- **`429` does not always have an empty body.** The global 600/10min limit does, but two
-  per-endpoint DNS-check limiters (one run per 5 minutes) return
-  `{"errors":[...],"code":"rate_limited"}` — the mailspace DNS check per domain, and the
-  site mail DNS check per site, sharing its limiter with the control panel.
-- **`502` now has three body shapes, not two** — the transactional-email provider adds
-  `{"errors":[...],"code":"log_search_failed"}` on the mail logs endpoint, alongside
-  Bunny's bare `error` string and the registrar's `errors` + `code`.
-- **`sites:read` covers four metrics endpoints, not three** — transactional mail is the
-  fourth.
-- **The site pending-delete lock covers transactional email too**, added to the
-  enumerated list of nested sub-resources it applies to.
-- **`400` gained `invalid_days`** (a non-numeric `days` on mail metrics) and **`409`
-  gained `already_provisioned`** (a verification retry on a mailspace already set up).
-- **Two new `202` shapes** in the enumerated set: the primary-domain verification returns
-  the verification block (poll the same path until `state` is `"provisioned"`), and the
-  site mail DNS check returns `{"status":"queued"}` with nothing to poll — re-read the
-  overview instead.
-- **`X-Auth-Account` is not required on the nested mailspace routes**, even though
-  `POST /api/mailspace` requires it. Sent without the header they resolve the mailspace
-  from the ones the token's user can reach, and an unreachable guid is a `404` with an
-  empty body — deliberately indistinguishable from one that does not exist.
-
-### Fixed
-
-- **`DELETE /api/mailspace/:id` no longer says purge is control-panel-only.** Purge is an
-  API endpoint (`POST /api/mailspace/:id/purge`) and is now linked from there. Restore
-  genuinely has no API route, and the entry now says only that.
-
-## [2026.8.1] - 2026-08-18
-
-Adds two product surfaces to the reference — **cPanel hosting** and **Mailspace**
-mail hosting — and corrects endpoint behavior that changed since the last release.
-
-**API reference verified against CloudPress platform release 2026.08.01.**
-
-> This release documents platform release 2026.08.01, which is **not yet live**.
-> The cPanel and Mailspace endpoints, the three new OAuth scopes, and the
-> `missing_account` and `domain_availability_unknown` error codes all ship with
-> it. Everything else below is already in production.
-
-### Added
-
-- **cPanel hosting** (`reference/endpoints-cpanel.md`, new). Account list/show,
-  ordering, package resizes, cancellation, immediate purge, control-panel
-  password changes, one-time control-panel login sessions, and per-account domain
-  management (aliases, subdomains, add-on domains) with the per-kind usage and
-  limit counters. Includes the availability gate (`cpanel_not_enabled`), the
-  full error-code table per endpoint, the 500-account listing ceiling, and the
-  role each operation requires — evaluated on the *owning* account, not on
-  `X-Auth-Account`.
-- **Mailspace mail hosting** (`reference/endpoints-orders.md`). Purchase, resize,
-  soft-delete, the domain-ownership TXT verification block, and the hold
-  semantics that edit access does not override.
 - **Backup exports** (`reference/endpoints-sites.md`). Request an archive export
   and poll for the short-lived presigned download URL, including why both the
   request *and* the status read are gated as `sites:write`.
 - **Three OAuth scopes:** `mailspace:read`, `mailspace:write`, and `cpanel:read`.
   Documented alongside the fact that there is deliberately no `cpanel:write` —
   every cPanel write is OAuth-blocked and needs a session or API-key credential.
-  Note this does **not** generalise to billing: `mailspace:write` and
-  `sites:write` each reach an endpoint that builds a cart and charges the account
-  off-session, so an OAuth token holding either can spend money.
+  Two consequences are called out explicitly, because neither is obvious from the scope
+  name:
+  - **They spend money.** `mailspace:write` and `sites:write` each reach an endpoint that
+    builds a cart and charges the account off-session, so an OAuth token holding either
+    can spend money. This does **not** generalise from the absence of a `billing:write`.
+  - **`mailspace:*` reaches mail itself, not just subscription metadata.**
+    `mailspace:read` reads delivery logs and downloads raw archived messages;
+    `mailspace:write` reaches mailbox force-delete and the immediate purge of a
+    soft-deleted mailspace. There is no narrower mail scope to request instead.
+- **The gate chain for everything nested under `/api/mailspace/:id`** — the order, the
+  code for each (`stalwart_unavailable` 503, `not_authorized` 403, `mailspace_suspended`
+  403, `pending_delete` 403, `not_provisioned` 409), and which are decided on the HTTP
+  verb rather than the action name. `not_authorized` and `pending_delete` are verb-gated,
+  so reads stay available on a soft-deleted mailspace; `mailspace_suspended` is **not**,
+  and refuses reads too despite a message saying "cannot be modified". Two deliberate
+  exceptions: purge does not apply `pending_delete` (soft-deleted is its precondition) and
+  primary-domain verification does not apply `not_provisioned`.
+- **New codes and async shapes on the mail surface:** `400 invalid_days` (a non-numeric
+  `days` on mail metrics), `409 already_provisioned` (a verification retry on a mailspace
+  already set up), `503 delete_unavailable` / `restore_unavailable` (a mail-server read
+  that could not be *performed*, as distinct from a refusal — nothing was decided and a
+  retry is worth making), and two `202` shapes: the primary-domain verification returns
+  the verification block (poll the same path until `state` is `"provisioned"`), and the
+  site mail DNS check returns `{"status":"queued"}` with nothing to poll. Also:
+  `X-Auth-Account` is **not** required on the nested mailspace routes even though
+  `POST /api/mailspace` requires it.
 - **`list_site_tasks` MCP tool** (66 tools total), with the pagination difference
   from its REST counterpart called out.
 - **cPanel billing webhooks** (`reference/webhooks.md`). A third outbound payload
@@ -155,6 +120,11 @@ mail hosting — and corrects endpoint behavior that changed since the last rele
   and `POST /api/dns_zones` is a deliberate exception that returns the same
   message with no `code` key. Per-site task `404`s carry `code: "unknown_task"`;
   the global task endpoints return an empty `404` body instead.
+- **`429` no longer always means an empty body.** 2026.8.0 documented the rate-limit
+  response as empty; that is true of the global 600-per-10-minutes limit, but two
+  per-endpoint DNS-check limiters (one run per 5 minutes) return
+  `{"errors":[...],"code":"rate_limited"}` — the mailspace DNS check per domain, and the
+  site mail DNS check per site, which shares its limiter with the control panel.
 
 ### Fixed
 
