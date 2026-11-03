@@ -8,6 +8,81 @@ which CloudPress platform release its API reference describes; that is recorded
 separately, near the top of `skills/cloudpress-api/SKILL.md`, and is called out
 in each entry below.
 
+## [2026.11.0] - 2026-11-03
+
+Brings the reference up to date with everything the platform shipped from late August
+through early November: payment lanes at checkout, workspace moves and deletion,
+upcoming charges, mailbox forwarding, SSH credential regeneration, server-status
+refusals, and a re-check of the CDN, Shield and Tasks references.
+
+**API reference verified against CloudPress platform release 2026.11.3.**
+
+### Added
+
+- **Payment lanes at checkout** (`reference/endpoints-orders.md` → *Payment lanes and
+  refusal codes*). An order may be charged to a card up front, billed on a later invoice
+  (post-pay) or paid by bank transfer. CloudPress decides the lane per order; the response
+  says which one was taken (`payment.mode`, `payment.invoice_date`, `payment.method`, the
+  bank-transfer fields, and a top-level `billing` object on a post-pay `202`). New
+  `payment.status` values `awaiting_bank_transfer` and `on_next_invoice`, and the full list
+  of up-front refusal codes (`billing_permission_required`, `outstanding_balance_exceeded`,
+  `instant_payment_method_required`, `postpay_busy`, `bank_transfer_in_progress`, …).
+  Applies to orders, domain orders, site plan changes, cPanel orders and resizes, Mailspace
+  purchases and resizes, and the paid registrant change.
+- **Upcoming charges**: `GET /api/billing/upcoming_charges` (`billing:read`) and the MCP
+  tool `get_upcoming_charges` (the server now has 67 tools).
+- **Workspace moves**: `PATCH /api/accounts/:id` can re-parent a workspace with a
+  confirmation preview; `GET /api/accounts/:id` reports an open `move`;
+  `DELETE /api/accounts/:account_id/move` cancels an unpaid one.
+- **Mailbox forwarding**: `GET /api/mailspace/:id/forwardings` and
+  `GET`/`PATCH`/`DELETE .../forwardings/:mailbox_id`. Mail rules and forwarding refuse
+  forwarding loops (`forwarding_loop`).
+- **SSH credential regeneration**: `POST /api/sites/:id/ssh/regenerate` (`202` with the
+  task; one run per 5 minutes per site).
+- **Server status**: `node_status` on sites (region rollup on the list, per site on show)
+  and `ssh_status` on site show. Backups, exports, restores, SSH regeneration, SSO and the
+  cache endpoints answer `409 node_maintenance` / `node_offline` while the site's server is
+  unavailable; a restart during maintenance is held and answers `202` with `deferred: true`.
+- **Domain registrations**: `POST /api/domain_registrations/:id/renew_now`; new fields
+  `opt_out_deadline_at`, `renewal_invoice_on`, `auto_renew_enable_blocked` and
+  `renew_now_available`; auto-renew toggles return a `settlement`; a held registration
+  refuses changes with `422 domain_import_held`. Domain orders accept `nameserver_mode` /
+  `nameservers`.
+- **cPanel**: `PATCH .../domains/:id` changes a domain's document root; the domains list
+  returns `document_root`; adding a domain accepts `connect_method`, `mail`,
+  `replace_records` and `approved_conflicts` and can answer `conflicts_found`; account rows
+  carry `kind` (`hosting` / `mail_only`) and a new `unavailable` state.
+- **API keys** accept and return an `allowed_ips` list (single hosts or CIDR ranges).
+- **Subscriptions** return `annual_run_rate`; `run_rate` is deprecated.
+- **Mail domains** report `conflicts`, `released`, `dns_setup`, a managed-zone `mx`
+  verdict, per-row `notes`, and new `dns_state` and row `status` values; `dns_check` can
+  answer `503 dns_unreadable`. Mailspace show returns `webmail_ready`.
+- **DNS**: TLSA records are creatable; SVCB/HTTPS values are returned in presentation form.
+
+### Changed
+
+- **Authentication**: a credential for a deleted workspace gets `401 workspace_archived`;
+  a header-less user key whose every account is a trial gets `403 trial_account`; during
+  platform maintenance the API and `/mcp` answer `503 maintenance` with `Retry-After`.
+- `DELETE /api/accounts/:id` now archives an empty workspace, needs an admin role on it,
+  and refuses with typed codes (`forbidden`, `last_workspace`, `workspace_not_empty` with
+  `blockers`, `move_in_progress`). Account errors carry a `code`.
+- The dunning `402` body's `invoice.hosted_url` is `null` while a payment is processing.
+- Every endpoint under `/api/mailspace/:id/` can answer `503 mailspace_server_mismatch`;
+  Mailspace purchase and resize need billing permission (`403 not_authorized`).
+- Disabling a cache layer needs edit permission, not the destroy role. Custom WAF rule
+  names and descriptions are validated (`422 invalid_input`); rate-limit and custom-rule
+  updates clear an omitted description.
+- The cPanel account list is no longer capped at 500 accounts, and mail-only accounts are
+  listed. Removing any cPanel domain now cleans up the DNS records CloudPress created.
+- Completion callbacks: `data` can be `null`, `success` is `true` only for `OK`, and each
+  terminal transition sends its own delivery.
+
+### Removed
+
+- The inbound task and CDN-cache webhook endpoints are no longer documented; they are not
+  customer endpoints.
+
 ## [2026.8.1] - 2026-08-20
 
 Adds three product surfaces to the reference — **cPanel hosting**, **Mailspace mail

@@ -48,7 +48,7 @@ another cannot mutate the other's hosting. Failure is **`403`**
 
 | Operation | Required on the owning account |
 |---|---|
-| Order, resize, change password, add/remove a domain | `billing` (manage billing) |
+| Order, resize, change password, add/change/remove a domain | `billing` (manage billing) |
 | Cancel, purge | Site-lifecycle role (members only — non-member staff excluded) |
 | Create a control-panel session | `can_edit` |
 
@@ -62,10 +62,10 @@ account first and only falls back when it cannot.
 so the endpoint cannot be used to probe which usernames exist elsewhere on the
 platform.
 
-**Trial workspaces** are refused with **`403`** `trial_account` on the account order and
-resize, and on every nested write (password, purge, session, domain add/remove).
-Cancelling an account (`DELETE /api/cpanel_accounts/:username`) is deliberately **not**
-trial-gated — a trial workspace that somehow holds an account can still cancel it.
+**Trial workspaces** are refused with **`403`** `trial_account`. The API-wide trial gate
+applies to every endpoint here, reads and cancel included; the account order and
+resize and every nested write (password, purge, session, domain add/change/remove)
+also check it themselves.
 
 ---
 
@@ -79,7 +79,8 @@ username, constrained to `[A-Za-z0-9_]+`. Reads scope `cpanel:read`; writes OAut
 Query params: `page`, `per_page` (default `50`, max `100`), and `q`.
 
 `q` matches (case-insensitively, as a substring) the **username**, the **server**
-hostname, the account's **main domain**, and its **alias / add-on** domains.
+hostname, the account's **main domain**, and its **alias / add-on** domains. Mail-only
+accounts are searched the same way.
 **Subdomains are not searched** — rows the hosting server types as `main` or `sub` are
 excluded from the domain-match branch, so searching for `shop.example.com` will not
 find it as a subdomain.
@@ -87,18 +88,18 @@ find it as a subdomain.
 The response carries **no pagination metadata at all** — no total, no page count, no
 next-page link, just the `cpanel_accounts` array.
 
-**Do not page until the array comes back empty.** Because `provisioning` rows are
-appended to every page (see below), a page past the end of the real results still
-returns those rows rather than an empty array — a naive "loop until empty" never
-terminates while any account is provisioning. Stop when a page returns no rows you
-have not already seen, and see the caps below for why reaching the end still does not
-mean you saw everything.
+**Do not page until the array comes back empty.** Because `provisioning` and
+`unavailable` rows are appended to every page (see below), a page past the end of the
+real results still returns those rows rather than an empty array — a naive "loop until
+empty" never terminates while any account is provisioning or unavailable. Stop when a
+page returns no rows you have not already seen.
 
 ```json
 {
   "cpanel_accounts": [
     {
       "username": "acme123",
+      "kind": "hosting",
       "primary_domain": "example.com",
       "package": { "code": "M", "key": "basic", "label": "Basic" },
       "disk": { "used_mb": 2048, "quota_mb": 10240 },
@@ -117,14 +118,15 @@ mean you saw everything.
 | Field | Type | Notes |
 |-------|------|-------|
 | `username` | String | The cPanel username — the `:username` path segment for every other endpoint here. |
+| `kind` | String | `hosting` or `mail_only`. **Present only on live account rows** — `provisioning` and `unavailable` rows do not carry it. See *Mail-only accounts* below. |
 | `primary_domain` | String / null | The account's main domain. |
 | `package` | Object | `{ code, key, label }` — the **live** package on the hosting server. `code` is the raw server-side code — `S`/`M`/`L`/`XL` for catalog packages, but whatever the server reports otherwise — and `key` the catalog key (`mini`/`basic`/`pro`/`max`). **All three sub-fields are nullable** — see below. |
 | `local_package` | String | **Present only** while the package CloudPress last provisioned disagrees with the live mirror, **in either direction** (see below). Absent otherwise; do not treat its absence as an error, and do not use it as a resize-completion signal (poll the order for that). |
-| `disk` | Object | `{ used_mb, quota_mb }`. |
+| `disk` | Object | `{ used_mb, quota_mb }`. Both are `null` on `provisioning` and `unavailable` rows. |
 | `server` | String / null | Normalized hostname of the server holding the account. |
 | `mailbox_count` | Integer | Falls back to `0` when the mirror cannot be read. |
 | `addon_domain_count` | Integer | |
-| `state` | String | `active`, `provisioning`, `dunning_suspended`, `admin_suspended`, or `pending_deletion`. `pending_deletion` wins over both suspension states — it is terminal and changes which operations are possible. |
+| `state` | String | `active`, `provisioning`, `unavailable`, `dunning_suspended`, `admin_suspended`, or `pending_deletion`. `pending_deletion` wins over both suspension states — it is terminal and changes which operations are possible. `unavailable` is described below. |
 | `delete_scheduled_at` | String (ISO 8601) / null | The frozen purge date once cancelled; `null` while live. |
 | `subscription` | Object / null | `{ id, status, term }`. Emitted as an explicit **`null`** when the account has none — present-but-null, not omitted. |
 | `account` | Object | `{ id, name }` — the owning account. **Omitted entirely** when there is no local link, or the link has no account — **absent, not `null`**. See below. |
@@ -139,7 +141,7 @@ before reading through it.
 
 **All three `package` sub-fields are nullable.** `key` is **`null` for any package code
 outside the four-entry catalog** — the code path handles that explicitly as a real
-legacy case (accounts on packages predating the catalog), so treat a null `key` as
+case (accounts on packages outside the catalog), so treat a null `key` as
 normal data, not an error, and key your own logic on `code` when you need to round-trip
 an unknown package. `label` falls back to the raw code and is `null` only when that is
 empty too; `code` is `null` when the mirror reports no package at all.
@@ -152,28 +154,37 @@ CloudPress's own. It is also never emitted on `provisioning` rows, which have no
 mirror value to disagree with.
 
 - A just-ordered account appears with `state: "provisioning"` and the
-  mirror-sourced fields (`disk`, `server`) null and the counters `0`, so a client
-  that just POSTed can find its account before the hosting mirror syncs.
-- **Those `provisioning` rows are appended to *every* page.** They come from a
-  separate query that is not paginated, not filtered by `q`, and not subject to the
-  500-row caps below, and they are concatenated onto the end of each page's array. A
-  client paging through the list receives **the same provisioning rows repeated on
-  every page** — de-duplicate on `username` rather than accumulating pages blindly.
-  They are also why "at most 500 rows in total" is not literally true.
-- Mail-only accounts are **not** listed — they are not cPanel hosting accounts and
-  the other endpoints here `404` on them.
-- **Ceiling: several independent 500-row caps sit under this endpoint**, so a
-  workspace with more accounts than that cannot reach the remainder however it pages.
-  **Narrowing with `q` does not help** — `q` filters the already-capped set in memory,
-  after the cap has been applied, so it can only ever return a subset of the same 500
-  and never reaches what the cap left out. If you may be near the ceiling, treat this
-  endpoint as incomplete rather than authoritative.
-  - The **username allow-list** that seeds the read is capped **with no ordering** —
-    a `DISTINCT … LIMIT 500` with no `ORDER BY`. *Which* 500 usernames it yields is
-    therefore undefined and need not be stable between calls.
-  - The **hosting-mirror fetches** keyed on those usernames are each capped at 500
-    too, but those **are** ordered by username. The unordered layer is the allow-list,
-    not the mirror.
+  mirror-sourced fields (`disk.used_mb`, `disk.quota_mb`, `server`) null and the
+  counters `0`, so a client that just POSTed can find its account before the hosting
+  mirror syncs.
+- **`state: "unavailable"`** rows are accounts that belong to the workspace but whose
+  record on the hosting side cannot be matched to them with certainty (for example, the
+  username matches more than one hosting record). They are shaped like `provisioning`
+  rows — mirror-sourced fields null or `0`, no `kind` — and nothing live is shown for
+  them. They are filtered by `q` on the username only. Operations addressed to such a
+  username are refused: an authorized caller gets **`503`** `cpanel_unavailable`, anyone
+  else **`404`** `account_not_found`.
+- **Those `provisioning` rows (and the `unavailable` rows) are appended to *every*
+  page.** They come from separate queries that are not paginated and are concatenated
+  onto the end of each page's array; `provisioning` rows are not filtered by `q`. A
+  client paging through the list receives **the same rows repeated on every page** —
+  de-duplicate on `username` rather than accumulating pages blindly.
+- **Mail-only accounts are listed** alongside hosting accounts — see below.
+
+#### Mail-only accounts
+
+A workspace can hold mail-only accounts (`kind: "mail_only"`) next to its hosting
+accounts. They appear in the list and in `GET /api/cpanel_accounts/:username`. A
+mail-only row has no hosting package, so `package` sub-fields are `null` and `disk`
+figures `0` unless the record carries them; mailbox and domain counts and `state` work
+as for hosting accounts. What a mail-only account supports:
+
+| Operation | Mail-only account |
+|---|---|
+| View, list | Yes |
+| Cancel (`DELETE`), purge | Yes |
+| Resize (`PATCH`) | **`422`** `resize_not_supported` — only cancellation is available. |
+| Password, session, domains (list, add, change, remove) | **`404`** `account_not_found` — these endpoints address hosting accounts only. |
 
 **Codes:** `400` `missing_account`, `403` `cpanel_not_enabled`, `503` `cpanel_unavailable`.
 
@@ -188,13 +199,19 @@ The same object as the list, under a `cpanel_account` key.
 
 **Codes:** `400` `missing_account`, `403` `cpanel_not_enabled`, `404` `account_not_found`, `503` `cpanel_unavailable`.
 
+A username the platform cannot resolve to exactly one account answers `503`
+`cpanel_unavailable` to an authorized caller and `404` `account_not_found` to anyone
+else (see `unavailable` above).
+
 This read is deliberately **not** blocked while the account is suspended or pending
 deletion — a client can always still see why an account is locked.
 
 #### POST /api/cpanel_accounts — order an account. Returns **`202`**.
 
-Payment-first: this charges the billing account's saved default payment method
-off-session and provisions asynchronously. **OAuth-blocked.**
+Places an order through the same cart and checkout flow as sites and provisions
+asynchronously. **OAuth-blocked.** How the order is paid is decided per order from the
+billing account's setup — do not assume a particular payment method or lane. Read
+`payment` (and `billing`, when present) in the response; see [Carts](endpoints-orders.md#carts).
 
 ```json
 { "package": "basic", "term": "monthly", "domain": "example.com",
@@ -220,26 +237,34 @@ off-session and provisions asynchronously. **OAuth-blocked.**
                  "poll_url": "https://my.cloudpress.com/api/orders/<id>" } ] }
 ```
 
+The `payment` block varies with how the order is paid: its `status` and its extra fields
+(for example `mode`, `invoice_date`, or bank-transfer details) are defined under
+[Carts](endpoints-orders.md#carts). A top-level `billing` object (with `mode`,
+`invoice_date` and `entries`) is added on orders that are put on the next invoice rather
+than charged now. Branch on what the response carries, not on a predicted method.
+
 Both `poll_url` values are **absolute URLs**, not paths — don't prepend your base URL
 to them.
 
 `orders` is **empty** during the async window on Stripe-billed plans (the order is
 minted once the charge settles) — poll `cart.poll_url`. Branch on the envelope, not on
-the HTTP status. Note the two cPanel operations differ: the **order** (`POST`) is a fresh
-charge, so a decline or 3DS challenge surfaces as `payment.status:
-"awaiting_authentication"`; the **resize** (`PATCH`) is a proration and surfaces the same
-situation as `processing` with a populated `payment.hosted_invoice_url`. See
-[Carts](endpoints-orders.md#carts).
+the HTTP status. Where the order is charged to a card, the two cPanel operations differ:
+the **order** (`POST`) is a fresh charge, so a decline or 3DS challenge surfaces as
+`payment.status: "awaiting_authentication"`; the **resize** (`PATCH`) is a proration and
+surfaces the same situation as `processing` with a populated
+`payment.hosted_invoice_url`. See [Carts](endpoints-orders.md#carts).
 
 **Codes:** `400` `missing_account` / `unknown_package` / `invalid_term` /
 `product_unavailable` / `no_default_payment_method`; `401` `user_required`; `403`
 `cpanel_not_enabled` / `trial_account` / `not_authorized`; `422` `no_price_for_plan` /
-`domain_not_owned` / `domain_not_registered` / `domain_in_use` / `cart_add_failed` /
-`cart_pay_failed`; `503` `cpanel_unavailable`.
+`domain_not_owned` / `domain_not_registered` / `domain_in_use` / `domain_dns_zone_exists` /
+`cart_add_failed` / `cart_pay_failed`; `503` `cpanel_unavailable`. Payment refusals use
+the codes listed under *Payment refusals* below.
 
 `domain_not_owned` means the name is not in this workspace; `domain_not_registered`
 means it is not registered anywhere; `domain_in_use` means it is already live on
-another hosting account.
+another hosting account; `domain_dns_zone_exists` means the name is not available as the
+main domain of a new account — choose a different domain.
 
 The `400` `no_default_payment_method` body carries a third key, **`remediation`**,
 alongside the usual `errors` and `code` — a human-readable string naming the fix
@@ -252,6 +277,31 @@ writing your own copy:
   "remediation": "Add a default payment method to the billing account before creating orders via the API." }
 ```
 
+#### Payment refusals (order and resize)
+
+Because the payment lane is decided per order, both `POST` and `PATCH` can be refused
+before anything is charged or invoiced. The body is `{"errors":[...],"code":"..."}`,
+often with a `remediation` string — surface it. The codes below come from the
+shared checkout; other fields (for example
+`outstanding_cents`, `limit_cents`, `currency`) may accompany them.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `billing_details_incomplete` | `400` | The billing account's billing contact lacks address, city or country. |
+| `billing_permission_required` | `403` | The workspace must have this placed by a user who manages billing on its billing account. |
+| `outstanding_balance_exceeded` | `422` | Open invoices exceed the workspace's limit. |
+| `in_flight_limit_exceeded` | `422` | Orders already in flight exceed the limit. |
+| `recent_dispute` | `422` | A recent payment dispute blocks the order. |
+| `bank_transfer_refused` | `422` | The order cannot be placed by bank transfer right now. |
+| `bank_transfer_in_progress` | `409` | An earlier order is still being completed — do not place it again yet. |
+| `bank_transfer_busy` | `409` | Retry in a few seconds. |
+| `bank_transfer_failed` | `422` | The order was started but could not be completed — do not repeat the request; contact support. |
+| `postpay_busy` | `409` | Retry in a few seconds. |
+| `postpay_route_changed` | `422` | Retry the request. |
+| `payer_in_dunning` | `422` | Pay the workspace's open invoices, then retry. |
+| `instant_payment_method_required` | `422` | The paying account needs a card as its default payment method. |
+| `cart_pay_failed` | `422` | The submission failed; nothing was written. |
+
 #### PATCH /api/cpanel_accounts/:username — resize. Returns **`202`**.
 
 Changes the package and re-prorates billing. **OAuth-blocked.** The billing **term is
@@ -263,8 +313,10 @@ current term.
 ```
 
 `package` (required) is the only parameter — there is no `term`, `domain` or
-`callback` here, so this endpoint never returns `invalid_term`, `domain_not_owned` or
-`domain_in_use`. Response is the same cart envelope as `POST`.
+`callback` here, so this endpoint never returns `invalid_term`, `domain_not_owned`,
+`domain_in_use` or `domain_dns_zone_exists`. Response is the same cart envelope as
+`POST`; see *Payment refusals* above for the refusals both can return. A mail-only
+account cannot be resized.
 
 **Codes:** as `POST` for `400` `missing_account` / `unknown_package` /
 `product_unavailable` / `no_default_payment_method`, `401` `user_required`, `403`
@@ -277,10 +329,11 @@ current term.
 | `account_suspended` | `403` | Suspended by staff — contact support. Reported ahead of `service_suspended` when both hold, because the customer cannot clear it themselves. |
 | `pending_deletion` | `403` | The account is pending deletion; recover it first. Body carries `delete_scheduled_at`. |
 | `account_not_found` | `404` | |
+| `resize_not_supported` | `422` | A mail-only account — only cancellation is available. |
 | `resize_in_flight` | `409` | An earlier package change is still applying. Wait for it — a retry during the async charge window is refused rather than charged twice. |
 | `same_package` | `422` | Already on that package. Matched against **both** the live server package and the last one CloudPress provisioned, so a retry inside the mirror-lag window cannot double-charge. |
 | `usage_exceeds_package` | `422` | **Downgrades only.** The target package is smaller than current disk / mailbox / add-on-domain usage. Upgrades are never usage-checked. |
-| `no_billing_subscription` | `422` | Stripe-billed plan with no Stripe-linked subscription (a migrated account never billed through CloudPress). |
+| `no_billing_subscription` | `422` | Stripe-billed plan, but the account has no Stripe-linked subscription to prorate against. |
 | `subscription_not_proratable` | `422` | The cart could not be staged as a proration; refused rather than charged as a new purchase. |
 
 #### DELETE /api/cpanel_accounts/:username — cancel. Returns **`202`**.
@@ -405,8 +458,9 @@ retrieves their files before the retention window closes.
 ### cPanel Accounts / Domains
 
 **Base route:** `/api/cpanel_accounts/:cpanel_account_username/domains` — aliases
-(parked), subdomains and add-on domains. The list is `cpanel:read`; create and delete
-are **OAuth-blocked** and need `billing`.
+(parked), subdomains and add-on domains. The list is `cpanel:read`; create, update and
+delete are **OAuth-blocked** and need `billing`. Hosting accounts only — a mail-only
+account answers `404` `account_not_found` here.
 
 #### GET .../domains — list the account's domains
 
@@ -416,8 +470,10 @@ through this API is visible as soon as the server has finished building it.
 ```json
 {
   "domains": [
-    { "name": "example.com", "type": "main", "domain_type": null },
-    { "name": "shop.example.com", "type": "sub", "domain_type": "subdomain" }
+    { "name": "example.com", "type": "main", "domain_type": null,
+      "document_root": "/home/acme123/public_html" },
+    { "name": "shop.example.com", "type": "sub", "domain_type": "subdomain",
+      "document_root": "/home/acme123/public_html/shop" }
   ],
   "usage": {
     "addon":     { "count": 1, "limit": 3,    "unlimited": false, "at_limit": false },
@@ -432,6 +488,7 @@ through this API is visible as soon as the server has finished building it.
 | `domains[].name` | String | |
 | `domains[].type` | String / null | The **raw** type cPanel reports (`main`, `addon`, `sub`, `parked`, `alias`, …) — server-dependent. |
 | `domains[].domain_type` | String / null | The normalized vocabulary this API speaks: `parked`, `subdomain`, `addon`, or `null`. Derived server-side by mapping the raw `type`. It is `null` **both** for the main domain (which cannot be removed) **and for any raw `type` the mapping does not recognize** — the vocabulary is server-dependent, so an unfamiliar value normalizes to `null` rather than erroring. A `null` here therefore means "not removable through this API", not "this is the main domain"; use `type` to tell the two apart. |
+| `domains[].document_root` | String / null | The absolute path of the domain's document root on the hosting server. `null` when it could not be read (the key is always present). An alias reports the main domain's root unless the server lists its own. |
 | `usage.<kind>.count` | Integer | Per-kind counter for `addon` / `alias` / `subdomain`. |
 | `usage.<kind>.limit` | Integer / null | `null` when unlimited **or unknown** — the two are not distinguished by this field. |
 | `usage.<kind>.unlimited` | Boolean | `true` only when the server actually said "unlimited". |
@@ -453,6 +510,11 @@ through this API is visible as soon as the server has finished building it.
 | `label` | String | For `subdomain` | A single DNS label, no dots. |
 | `rootdomain` | String | For `subdomain` | The parent, which must be one of this account's own domains. |
 | `dir` | String | No | Document root (subdomain/addon). |
+| `connect_method` | String | No | `zone`, `nameservers` or `a_record`. `a_record` means CloudPress writes no DNS records for the domain (you point it yourself). `nameservers` is accepted only for a registrable domain itself, not a name under it. Any other value is `invalid_connect_method`. Ignored for `subdomain`. |
+| `seed_dns` | Boolean | No | `false` is treated as `connect_method: "a_record"` when `connect_method` is omitted. |
+| `mail` | Boolean | No | Also set up the domain's mail DNS records. Defaults to `false`; has no effect if the domain's mail is already served by Mailspace. Ignored for `subdomain`. |
+| `replace_records` | Boolean | No | Consent to replace DNS records that are in the way (see `conflicts_found` below). Defaults to `false`. |
+| `approved_conflicts` | Array of String | No | With `replace_records`, the `record_guid` values from a previous `conflicts` list that you approve replacing. Omit to approve every conflict found at that moment. If a conflicting record outside your list turns up, the call is refused with `conflicts_found` again. |
 
 An alias's share target is **not** a parameter — it is always resolved server-side to
 the account's primary domain.
@@ -464,17 +526,71 @@ the account's primary domain.
 **`202`, not `201`, and it matters:** the server returns success from the create
 before the vhost/zone rebuild finishes, so the domain can be missing from
 `GET .../domains` for a short while afterwards. Poll that list for the domain rather
-than treating this response as proof it is live.
+than treating this response as proof it is live. DNS records, unless you chose
+`a_record`, are set up in the background after the `202`; the response does not report
+their progress.
+
+**`conflicts_found`.** When creating an alias or add-on would write DNS records that
+collide with records already in the zone, and `replace_records` is not set, the call is
+refused with **`422`** and a `conflicts` array alongside `errors` and `code`:
+
+```json
+{ "errors": ["..."], "code": "conflicts_found",
+  "conflicts": [ { "record_guid": "<guid>", "type": "A", "host": "example.com",
+                   "value": "192.0.2.10", "site_name": null, "managed_by": null } ] }
+```
+
+`site_name` names the site using the record (or `null`); `managed_by` is `null` for a
+record you created. Retry with `replace_records: true` (optionally with
+`approved_conflicts`) to replace them. Whether a given create is checked depends on the
+connect method and the hosting server, so do not rely on it never or always occurring.
 
 **Codes:** `400` `missing_account`; `401` `user_required`; `403` `cpanel_not_enabled` /
 `trial_account` / `not_authorized` / `pending_deletion`; `404` `account_not_found`;
 `422` `invalid_domain_type` / `domain_blank` / `invalid_hostname` / `label_blank` /
 `invalid_label` / `rootdomain_blank` / `invalid_parent_domain` / `domain_not_eligible` /
-`addon_domain_limit_reached` / `alias_domain_limit_reached` / `domain_create_failed`;
-`503` `cpanel_unavailable`.
+`addon_domain_limit_reached` / `alias_domain_limit_reached` / `domain_create_failed` /
+`domain_already_on_account` / `domain_on_other_own_account` / `invalid_connect_method` /
+`conflicts_found`; `503` `cpanel_unavailable`.
 
 `domain_not_eligible` is deliberately generic — distinguishing the reasons would let a
-client probe how any domain is known on the platform.
+client probe how any domain is known on the platform. `domain_already_on_account` means
+the domain is already on this account; `domain_on_other_own_account` means it is on
+another of this workspace's cPanel accounts — the body carries **`holder_username`**
+naming it; remove it there first.
+
+#### PATCH .../domains/:id (or PUT) — change a document root. Returns **`200`**.
+
+`:id` is the domain **name**. Moves where an add-on domain or subdomain is served from.
+**OAuth-blocked**; needs `billing`. Synchronous.
+
+```json
+{ "document_root": "public_html/shop" }
+```
+
+| Param | Type | Required | Notes |
+|-------|------|----------|-------|
+| `document_root` | String | Yes | A folder that **already exists** inside the account's home directory, **relative to it**. Refused: the home directory itself, an absolute path, a path with a hidden (dot-prefixed) segment or `~` or `\`, a path over 255 characters, or a system folder (for example `etc`, `mail`, `ssl`, `tmp`, `logs`, `backups`). |
+
+Only an **add-on domain or subdomain** has an editable root; the main domain and aliases
+answer `document_root_not_editable`.
+
+```json
+{ "status": "updated", "domain": "shop.example.com",
+  "document_root": "/home/acme123/public_html/shop",
+  "previous_document_root": "/home/acme123/public_html/shop-old",
+  "also_affected": [] }
+```
+
+`status` is `updated`, or `unchanged` when the domain already served from that folder.
+Both roots in the response are **absolute** paths, while the request is relative.
+`also_affected` lists other domains on the account that share the same site directory
+setting and therefore move too (possibly empty).
+
+**Codes:** `400` `missing_account`; `401` `user_required`; `403` `cpanel_not_enabled` /
+`trial_account` / `not_authorized` / `pending_deletion`; `404` `account_not_found` /
+`domain_not_found`; `422` `document_root_not_editable` / `invalid_document_root` /
+`document_root_not_found` / `document_root_update_failed`; `503` `cpanel_unavailable`.
 
 #### DELETE .../domains/:id — remove a domain. Returns **`200`**.
 
@@ -491,8 +607,8 @@ Optional param `rootdomain` is a hint for a subdomain's parent, honored only whe
 is genuinely one of this account's own parents; otherwise the server-side derivation
 wins.
 
-Removing a **subdomain** also strips its records from the parent DNS zone; alias and
-add-on removals deliberately leave the zone in place for reuse.
+Removal of any kind queues, in the background, the removal of the DNS records CloudPress
+itself created for the domain; the DNS zone and records you created are left in place.
 
 ```json
 { "status": "removed", "domain": "second-example.com", "domain_type": "addon" }

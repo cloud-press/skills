@@ -10,7 +10,7 @@ required on these routes — an account-scoped credential resolves the mailspace
 that account, and a user/session/OAuth credential sent without the header resolves the
 mailspaces its user can reach. The examples below send it anyway.
 
-**Every endpoint in this file inherits the same six gates, evaluated in this order.**
+**Every endpoint in this file inherits the same seven gates, evaluated in this order.**
 They are not repeated per endpoint; only endpoint-specific codes are listed below each
 one.
 
@@ -19,14 +19,18 @@ one.
    credential. Deliberately indistinguishable.
 3. **403** `not_authorized` — decided on the **HTTP verb**: `GET` and `HEAD` always
    pass; anything else needs edit permission on the mailspace's own workspace.
-4. **403** `mailspace_suspended` — staff block or dunning hold
-   (`"This mailspace is on hold and cannot be modified. Please contact support."`).
-   **Not verb-gated, unlike #3 and #5: reads are refused too**, despite the message
+4. **503** `mailspace_server_mismatch` — the mailspace cannot currently be reached on
+   the mail platform (`"This Mailspace account is temporarily unavailable. Please
+   contact support."`). **Not verb-gated: reads are refused too**, and retrying does
+   not clear it.
+5. **403** `mailspace_suspended` — staff block or dunning hold
+   (`"This Mailspace account is on hold and cannot be modified. Please contact support."`).
+   **Not verb-gated, unlike #3 and #6: reads are refused too**, despite the message
    saying "cannot be modified".
-5. **403** `pending_delete` — the mailspace is soft-deleted. Verb-gated like #3, so
+6. **403** `pending_delete` — the mailspace is soft-deleted. Verb-gated like #3, so
    **reads stay available for the whole retention window**.
-6. **409** `not_provisioned` — the mailspace is not in the mail server yet
-   (`"This mailspace is not provisioned yet. Complete domain verification first."`).
+7. **409** `not_provisioned` — the mailspace is not in the mail server yet
+   (`"This Mailspace account is not provisioned yet. Complete domain verification first."`).
 
 Error envelope is `{"errors": ["…"], "code": "…"}`. Error messages are **always
 English regardless of `Accept-Language`** — branch on `code`, never on the text.
@@ -40,6 +44,7 @@ per controller:
 | App passwords | `index` | `create`, `update`, `destroy` |
 | Mail rules | `index` | `create`, `update`, `destroy`, `toggle`, `move`, `adopt` |
 | Vacation responses | `index`, `show` | `update`, `destroy` |
+| Forwardings | `index`, `show` | `update`, `destroy` |
 | Purged mailboxes | `index` | `update` |
 | Archived items | `index`, `show`, `download` | `restore`, `destroy` |
 
@@ -252,8 +257,9 @@ Response is the `mailbox` object of `#show`'s **summary** fields plus `created_a
 
 `create_failed` covers an enumerated set, distinguishable only by the `errors` text:
 the package's mailbox limit is already reached; `quota_mb` exceeds the package's whole
-storage pool; the address is already used by a mailbox, group or mailing list in this
-mailspace; a submitted group or list address is not one of this mailspace's own; the
+storage pool; the address, or any alias sent with it, is already used by a mailbox, group or
+mailing list in this mailspace (the whole set is checked before anything is created, so a
+colliding alias no longer leaves a mailbox behind without it); a submitted group or list address is not one of this mailspace's own; the
 group/list check could not be performed against the mail server; or the mail server
 refused the create.
 
@@ -501,7 +507,8 @@ the rule segment spelled **`:rule_id`** (`.../mail_rules/:rule_id`). `toggle` an
 
 **A rule is not an addressable object — the script is.** A mailbox has exactly one
 active filter script, and every rule (plus the out-of-office reply that
-[Vacation Responses](#vacation-responses) writes) is a block inside it. There is no
+[Vacation Responses](#vacation-responses) writes and the mailbox forwarding that
+[Forwardings](#forwardings) writes) is a block inside it. There is no
 "update rule 3" call on the mail server, so **every mutation is a whole-script
 read-modify-write**. Three consequences:
 
@@ -577,6 +584,18 @@ way the three read-only fields are. Of the writable ones, `move` needs a folder 
 `forward` needs a value that parses as an email address; `mark_read`, `star` and
 `discard` take none.
 
+**Forwarding limits on a rule.** The mail server performs **one redirect per message** and
+silently drops a surplus one at runtime, so a write is refused rather than saved as a
+rule that quietly loses mail. A rule that has **both** a `forward` and a `discard` action,
+or **more than one** `forward` action, is **422** `invalid_rule`. The check judges the
+rule as it would be stored, so a `PATCH` that only renames a rule already stored with such
+a combination (written by another mail client) is refused too, until the offending action
+is removed. A rule that forwards to this mailbox's own address or alias (a `+tag` form
+counts as the mailbox itself), or to another mailbox of the same mailspace that already
+forwards back here, is **422** `forwarding_loop` on create, `PATCH` and an enabling
+`toggle`. Only forward addresses the save *adds* are checked, so an unrelated toggle,
+move or delete is never blocked by a pre-existing loop.
+
 #### GET .../mail_rules — list rules in evaluation order
 
 ```json
@@ -616,7 +635,7 @@ than saved.
 
 **Codes:** **400** `invalid_rule` (unknown condition field or action type); **404**
 `unknown_mailbox`; **409** `script_unmanaged`; **422** `invalid_rule` /
-`unsupported_rule` / `mail_rules_unavailable` / `save_failed`.
+`unsupported_rule` / `forwarding_loop` / `mail_rules_unavailable` / `save_failed`.
 
 The two spellings of `invalid_rule` are deliberate: **400** means the request used a
 word that is not in the vocabulary at all, **422** means the vocabulary was right and
@@ -633,7 +652,7 @@ rewriting it would silently turn it into a different rule. Toggle, move and dele
 still work on it.
 
 Response and codes as `POST` (status **200**), plus **404** `unknown_rule` and **409**
-`rule_not_editable`.
+`rule_not_editable`. `forwarding_loop` applies here as on `POST`.
 
 #### DELETE .../mail_rules/:rule_id — delete a rule
 
@@ -654,10 +673,11 @@ Works on a rule that is not `editable`.
 | `enabled` | Boolean | No | **Omitting it flips the current value**, which is not idempotent — a retry after a timeout flips it back. Automated callers should always send it explicitly. |
 
 Works on a rule that is not `editable` — turning a rule off does not touch what it
-matches. Response is the `PATCH` shape.
+matches. Response is the `PATCH` shape. Enabling a rule that forwards back to this
+mailbox is **422** `forwarding_loop`; turning one off never is.
 
 **Codes:** **404** `unknown_mailbox` / `unknown_rule`; **409** `script_unmanaged`;
-**422** `mail_rules_unavailable` / `save_failed`.
+**422** `forwarding_loop` / `mail_rules_unavailable` / `save_failed`.
 
 #### PATCH .../mail_rules/:rule_id/move — reorder one place
 
@@ -810,6 +830,139 @@ false`, and `subject` / `text_body` / `html_body` / `from_date` / `to_date` all 
 
 **Codes:** **404** `unknown_mailbox`; **409** `script_unmanaged`; **422**
 `mail_rules_unavailable` / `save_failed`.
+
+---
+
+### Forwardings
+
+**Base route:** `/api/mailspace/:mailspace_id/forwardings`, keyed by **`:mailbox_id`** —
+the **mailbox guid**, not an id of its own (the route is *not* nested under `mailboxes`).
+One forwarding per mailbox: every message the mailbox receives is sent on to one other
+address.
+
+Forwarding is a **third block in the same script** as the mailbox's filter rules and its
+out-of-office reply — it cannot be a filter rule, because a rule needs a condition and
+"forward everything" has none. Everything the mail-rules section says about whole-script
+writes and `unmanaged` therefore applies unchanged: a script written outside CloudPress's
+rule builder is never overwritten implicitly (**409** `script_unmanaged`), and
+`POST .../mailboxes/:mailbox_id/mail_rules/adopt` is the explicit opt-in — there is no
+separate adopt here. Writes on one mailbox are serialized server-side.
+
+**There is no `POST` route.** `PATCH` is an upsert.
+
+A mailbox that is `pending_deletion` is not addressable by `show`, `update` or `destroy`
+(**404** `unknown_mailbox`), and is omitted from the index.
+
+**One redirect per message.** The forwarding block runs *before* the mailbox's rules, and
+the mail server performs a single redirect per message. A rule on the same mailbox that
+carries a `forward` action therefore **silently stops taking effect while forwarding is
+enabled**. That is reported, not refused: `rule_forward_addresses` on the other three
+actions names the affected addresses so a client can warn.
+
+#### GET .../forwardings — forwarding state for every mailbox
+
+**Served from local cached state — this endpoint never touches the mail server.** Reading
+a live script costs a fetch plus a blob download *per mailbox*, which is not a list
+operation, so the list is **stale** for any mailbox whose script was last changed
+elsewhere. Ordered by `email`. Mailboxes pending deletion are omitted.
+
+```json
+{ "forwardings": [
+    { "mailbox_id": "<guid>", "email": "sales@example.com", "synced": true,
+      "configured": true, "enabled": true,
+      "address": "elsewhere@example.com", "keep_copy": true } ] }
+```
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `mailbox_id` | String (UUID) | The mailbox guid — the segment for the other three actions. |
+| `email` | String | |
+| `synced` | Boolean | `false` when this mailbox has no cached summary yet (its script has not been read or written since forwarding shipped). |
+| `configured` | Boolean | A forwarding address is stored. |
+| `enabled` | Boolean | Mail is actually sent on. Separate from `configured` because an address can be stored with forwarding switched off. |
+| `address` | String / null | The destination. |
+| `keep_copy` | Boolean | `true`: the message also stays in this mailbox. `false`: mail passes straight through — nothing is stored in the mailbox and its filter rules do not run. |
+
+**On a `synced: false` row, `configured`, `enabled` and `keep_copy` are `false` and
+`address` is `null` — not "no forwarding".** They mean "unknown". `GET` that mailbox's own
+forwarding for live state before concluding anything.
+
+This response carries **no `unmanaged` key** — only the three per-mailbox actions do.
+
+**Codes:** none beyond the inherited gates. `not_authorized` cannot occur on a `GET`.
+
+#### GET .../forwardings/:mailbox_id — one mailbox, read live
+
+```json
+{ "forwarding": {
+    "mailbox_id": "<guid>", "email": "sales@example.com",
+    "configured": true, "enabled": true,
+    "address": "elsewhere@example.com", "keep_copy": true },
+  "rule_forward_addresses": [],
+  "unmanaged": false }
+```
+
+`configured: false` with `address: null` means the mailbox forwards nowhere. All keys are
+always present. `rule_forward_addresses` lists the addresses this mailbox's **enabled
+rules** forward to; non-empty while `enabled` is `true` means those rule actions are not
+taking effect. `unmanaged: true` means the script was written outside CloudPress and every
+write answers **409** `script_unmanaged` until adopted.
+
+**Codes:** **404** `unknown_mailbox`; **409** `mailbox_not_provisioned` (the mailbox has
+no account on the mail server yet — deterministic, so retrying does not help; this is the
+mailbox-level twin of the mailspace-level `not_provisioned`); **503**
+`forwarding_unavailable` (the script could not be read — **a `503`, not the `422` that the
+mail-rules and vacation reads use**; never reconcile against an empty body on this
+failure).
+
+#### PATCH .../forwardings/:mailbox_id — create or replace (upsert)
+
+Every field is optional; an **omitted** field keeps its stored value.
+
+| Param | Type | Notes |
+|-------|------|-------|
+| `enabled` | Boolean | Whether mail is actually sent on. Defaults to `true` for a mailbox with no forwarding yet, and to the stored value otherwise. |
+| `address` | String | The one destination; must parse as an email address. `""` removes forwarding entirely (as `DELETE` does). |
+| `keep_copy` | Boolean | Whether the message also stays in this mailbox. Defaults to `true` — the choice that cannot lose mail — for a mailbox with none yet, and to the stored value otherwise. |
+
+An omitted field is re-supplied from what is stored before the write, which is what makes
+`{"enabled": false}` switch forwarding off instead of erasing the address.
+
+**Loops are refused.** A mailbox may not forward to itself or to one of its own aliases (a
+`+tag` form counts as the mailbox itself) — **422** `forwarding_loop`; the mail server
+would drop such a redirect silently. An *enabled* forward to another mailbox of this
+mailspace that already forwards back here, directly or through others, is refused with the
+same code. Switching a forwarding off is never refused for this. Loops through an external
+address, through a catch-all, or through an alias added later are **not** detected.
+
+Response is the `GET` one-mailbox shape, status **200**.
+
+**Codes:** **404** `unknown_mailbox`; **409** `mailbox_not_provisioned` /
+`script_unmanaged`; **422** `invalid_address` / `forwarding_loop` / `save_failed`; **503**
+`forwarding_unavailable`.
+
+A change to a mailbox's forwarding that alters its stored address or settings is recorded
+in the audit log with the values before and after, because forwarding copies all future
+mail to another address.
+
+```bash
+curl -X PATCH -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"address":"elsewhere@example.com","keep_copy":true}' \
+  "https://my.cloudpress.com/api/mailspace/<guid>/forwardings/<guid>"
+```
+
+#### DELETE .../forwardings/:mailbox_id — stop forwarding
+
+The forwarding block drops out of the mailbox's script and its **filter rules and
+out-of-office reply are left exactly as they were**. Idempotent — removing forwarding a
+mailbox does not have is a **200**.
+
+Response is the `GET` one-mailbox shape with forwarding cleared: `configured: false`,
+`enabled: false`, `address: null`, `keep_copy: false`.
+
+**Codes:** **404** `unknown_mailbox`; **409** `mailbox_not_provisioned` /
+`script_unmanaged`; **422** `save_failed`; **503** `forwarding_unavailable`.
 
 ---
 

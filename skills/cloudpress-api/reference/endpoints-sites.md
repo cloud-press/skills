@@ -26,6 +26,10 @@ Each item:
 { "id": "<guid>", "name": "my-site", "created_at": "...", "updated_at": "...",
   "primary_domain": "my-site.example.com", "location": "pdx", "package": "Basic",
   "dunning_suspended": false, "pending_delete": false, "delete_scheduled_at": null,
+  "node_status": { "state": "online", "since": null, "planned": false, "message": null,
+    "operations": { "power": "available", "backup": "available", "restore": "available",
+      "export": "available", "scale": "available", "bastion_password_reset": "available",
+      "config_changes": "available" } },
   "account": { "id": "<guid>", "name": "Acme" } }
 ```
 
@@ -33,6 +37,7 @@ Each item:
 |---|---|
 | `pending_delete` | Always present. `true` while the site is soft-deleted and awaiting purge. |
 | `delete_scheduled_at` | Always present. The frozen purge date; `null` for a live site. |
+| `node_status` | The **region** rollup (coarse): the state of the site's region as last reported, not of the exact servers hosting this site. Use `GET /api/sites/:id` for the per-site value. An unknown or stale region reads `online`. Shape and values: [Node status](#node-status). |
 | `dunning_suspended` | The subscription status stays `active` for a dunning-suspended site, so this is the only signal in the list that per-site endpoints will return `402`. |
 
 #### GET /api/sites/:id
@@ -51,11 +56,13 @@ fields missing (not null: *absent*) for a pending-delete site.
     "domain_cname": "<cdn-hostname>",
     "sftp_base_path": "/home/sftpuser/apps/<service>/wordpress",
     "dunning_suspended": false,
+    "node_status": { "state": "online", "since": null, "planned": false, "message": null, "operations": { ... } },
     "account": { "id": "<guid>", "name": "Acme" },
     "domains": [ ... ],
     "subscription": { "id": "<guid>", "status": "active", "created_at": "...", "updated_at": "...",
       "price": { "amount_cents": 1000, "term": "monthly" }, "product": { "id": "basic", "name": "Basic" } },
     "ssh": { "ipaddr": "192.0.2.10", "username": "user", "password": "...", "port": 22 },
+    "ssh_status": "available",
     "created_at": "...", "updated_at": "..."
   }
 }
@@ -66,6 +73,8 @@ fields missing (not null: *absent*) for a pending-delete site.
 | `php_version` | Key always present; the value is `null` when the running container's variant cannot be read. |
 | `sftp_base_path` | `/home/sftpuser/apps/<service>/wordpress`, where `<service>` is the site's container-service name — or `null` when the service cannot be resolved. **Read it from the response; do not construct it.** |
 | `ssh` | Key always present. When the site has no SFTP credentials the value is an **empty object `{}`** — not `null`, not absent. |
+| `ssh_status` | `available`, `unavailable` or `none`. `unavailable`: the credentials could not be read just now (transient — retry). `none`: the site has no SSH/SFTP access configured. `ssh` is `{}` unless this is `available`. To rotate the password see [SSH regeneration](#sites--ssh-regeneration). |
+| `node_status` | **Per site**: the state of the servers hosting this site, read live (precise, unlike the region rollup in the list). Same shape as the list's. Operations it reports as `refused` answer `409` — see [Node status](#node-status). |
 | `domain_cname` | The site's CDN hostname, assigned per site by the CDN. Use the returned value; there is no pattern to derive it from. |
 
 **Pending-delete site** (`pending_delete: true`) — a reduced payload with a different key set:
@@ -83,7 +92,7 @@ fields missing (not null: *absent*) for a pending-delete site.
 ```
 
 `region`, `php_version`, `domain_cname`, `sftp_base_path`, `dunning_suspended`,
-`domains`, `subscription` and `ssh` are **omitted entirely** in this branch — the site
+`node_status`, `domains`, `subscription`, `ssh` and `ssh_status` are **omitted entirely** in this branch — the site
 is powered off, so those would either reach into a dead container or describe state
 that no longer applies. `status` and `delete_scheduled_at` appear only here.
 
@@ -94,6 +103,9 @@ Update name and/or change plan.
 ```
 - **Name-only** rename returns **`202`** (no body); a name validation failure returns **`422`** `{"errors":[...]}`.
 - **Plan change** flows through the cart/billing system and returns the **same cart envelope** as orders (poll the cart) — it does **not** return a `task_id`. The envelope's `poll_url` is an **absolute URL**, not a path: request it as given rather than joining it onto the API base. Constraints/errors: `multi_site_resize_unsupported` (422, single-site accounts only), `subscription_not_proratable` (422), `no_price_for_plan` (422), `cart_pay_failed` (422), unknown/unavailable product — `unknown_product`/`product_unavailable` (400), `no_default_payment_method` (400), billing-settling guard (**422** `billing_settling`).
+- **A plan change needs billing permission on the site's own workspace**, not just edit permission (a Site Manager, for example, lacks it). Without it the request is refused **`403`** `{"errors":["Not Authorized"],"code":"not_authorized"}` and nothing is changed — a `name` sent in the same request is **not** applied. A name-only PATCH needs edit permission only.
+- **Payment path is decided per order.** Do not assume a card charge: read `payment` in the `202` envelope (`payment.status`, and for a workspace invoiced by bank transfer `awaiting_bank_transfer` with `payment.method`, `invoice_id`, `invoice_number`, `amount_due_cents`, `currency`, `due_date`, `instructions`), and `billing` when it is present (`billing.mode` `postpay`, `invoice_date`, `entries`).
+- **Further refusal codes** (nothing is written unless stated): `billing_details_incomplete` (400); `outstanding_balance_exceeded` (422; adds `outstanding_cents`, `limit_cents`, `currency`), `in_flight_limit_exceeded`, `payer_in_dunning`, `recent_dispute`, `bank_transfer_refused`, `postpay_route_changed` (retry), `postpay_change_refused`, `postpay_failed` (all 422); `bank_transfer_failed` (422 — the order stopped after an invoice or subscription change was written; **do not retry**, it is left for support to resume); `billing_permission_required` (403 — cannot manage billing on the paying account); `bank_transfer_in_progress` (409 — an earlier order of the same payer is unfinished and held for support); `bank_transfer_busy` and `postpay_busy` (409 — another order of the payer is being placed; retry in a few seconds).
 - Blocked by the pending-delete lock (**403** `pending_delete`).
 
 #### POST /api/sites — no-op stub, returns `400`.
@@ -120,7 +132,7 @@ A site can be **soft-deleted**: it stops running and is retained until a schedul
 purge. While it is in that state, **every nested resource under
 `/api/sites/:site_id/...` documented in this file is locked — reads included, not just
 writes**. That covers backups, backup exports, restores, restart, domains,
-certificates, SSO and variants. Each returns:
+certificates, SSO, variants and SSH regeneration. Each returns:
 
 **`403 Forbidden`**
 ```json
@@ -160,12 +172,12 @@ Three distinct "nothing here" shapes — do not conflate them:
 - **A volume with a backup but no archives** → the key is present with an empty object `{}` (no `id`/`size`/`usage`/`archives`).
 
 #### PATCH .../backups/:id — create backup
-`:id` is the integer volume ID. Returns **`202`**. Unknown volume → `404` `{"errors":["Volume not found"]}`.
+`:id` is the integer volume ID. Returns **`202`**. Unknown volume → `404` `{"errors":["Volume not found"]}`. Refused **`409`** `node_maintenance` / `node_offline` while the site's server cannot take backups (see [Node status](#node-status)).
 ```json
-{ "name": "Pre-migration snapshot" }
+{ "name": "Before plugin update" }
 ```
 
-#### DELETE .../backups/:id — delete backup. Returns **`202`**. Unknown volume → `404` `{"errors":["Volume not found"]}`.
+#### DELETE .../backups/:id — delete backup. Returns **`202`**. Unknown volume → `404` `{"errors":["Volume not found"]}`. Same node-status `409` refusal as creating a backup.
 ```json
 { "backup_id": "abc123" }
 ```
@@ -198,6 +210,9 @@ rather than a read — a `sites:read` token cannot retrieve it.
 A `202` does **not** guarantee a *new* export started — if one is already in flight for
 that volume the duplicate is dropped. The status endpoint reflects the real archive
 state and is the only thing worth polling; there is no task id to follow.
+
+Refused **`409`** `node_maintenance` / `node_offline` while the site's server cannot run
+exports (see [Node status](#node-status)). Only the request is gated; the status read is not.
 
 #### GET .../export?backup_id=abc123 — export status
 
@@ -234,7 +249,7 @@ curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_I
 
 #### PATCH .../restores/:id — restore a backup
 `:id` is the volume ID; `backup_id` is the archive ID. Returns **`202`**.
-Unknown volume → `404` `{"errors":["Volume not found"]}`.
+Unknown volume → `404` `{"errors":["Volume not found"]}`. Refused **`409`** `node_maintenance` / `node_offline` while the site's server cannot restore (see [Node status](#node-status)).
 ```json
 { "backup_id": "abc123" }
 ```
@@ -243,7 +258,11 @@ Unknown volume → `404` `{"errors":["Volume not found"]}`.
 
 ### Sites / Restart
 
-`POST /api/sites/:site_id/restart` — restart the WordPress container. No params. Returns **`202`**. Scope `sites:write`.
+`POST /api/sites/:site_id/restart` — restart the WordPress container. No params. Scope `sites:write`.
+
+- **`202`**, empty body — the restart was queued.
+- **`202`** `{ "deferred": true, "code": "node_maintenance", "node_status": { ... } }` — the site's server is under maintenance; the restart is queued and runs once maintenance has finished. This is not an error — check for `deferred` before treating an empty body as the only success shape.
+- **`409`** `{ "errors": [...], "code": "node_offline" | "node_maintenance", "node_status": { ... } }` — the server refuses power actions (offline); nothing was queued.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
@@ -292,6 +311,8 @@ them and proceed.
 > the two values `ns1`/`ns2` carry in the response you received. Delegating to a
 > guessed or remembered hostname takes the domain dark.
 
+**Re-adding a hostname this site already has** with `provision_method` `dns` switches a CNAME-connected domain to our nameservers in place, instead of returning it unchanged; the response is the DNS shape above. That switch can also fail with these `422` codes: `owned_elsewhere` (the domain is registered to another customer), `hosted_elsewhere` (its DNS zone lives in another workspace), `zone_foreign` (the zone is outside the billing family), `missing_node_ip` (the site has no address to point records at), `provisioning_in_progress` (the domain is still being set up), `site_unavailable` (the site is being deleted), `invalid_domain` (the hostname has no registrable root), and `zone_create_failed` / `replace_failed` / `record_write_failed` / `switch_failed` (a DNS write failed; safe to retry). `conflicts_found` and `replace_records` apply to the switch as well.
+
 **Error codes:**
 
 | Code | Status | Meaning |
@@ -299,6 +320,7 @@ them and proceed.
 | `domain_blank` | `400` | No `domain` supplied. |
 | `conflicts_found` | `422` | A `dns` connect hit existing records in the zone. The body carries a `conflicts` array describing them — retry with `replace_records: true` to replace them, or resolve them yourself first. |
 | `hostname_in_use` | `422` | The hostname is already attached to a different site **anywhere in the billing family** — not just in the workspace you are calling with. The blocking site may therefore be one this token cannot see, including a pending-delete site still holding the hostname. |
+| `removal_in_progress` | `422` | This site's copy of the domain is still being removed. Retry once it is gone. |
 | `invalid_domain` | `422` | Validation or ownership rejection. Also the answer for a `dns` request against a root that a **different** customer holds a registration for, which is refused so a zone name cannot be claimed out from under them. |
 
 #### PATCH .../domains/:id — promote to primary. No params. **`202`**.
@@ -326,6 +348,59 @@ entire point of pre-issuance. Request the exact hostname.
 - `POST /api/sites/:site_id/domains/:id/refresh_certificate` — step 3, the recovery step. Re-reads the certificate status upstream: if a certificate is already active (for example one issued out-of-band through the standard flow) the domain is resolved; if issuance is still pending, completion is re-attempted. It never re-requests a new TXT challenge, so it is safe to call repeatedly while waiting. (scope `sites:write` **and** site write/modify permission)
 
 All three write steps pass through the Bunny responder, so upstream failures surface as **`502`** and an unprovisioned CDN as **`409`** `cdn_not_active`.
+
+---
+
+### Sites / SSH regeneration
+
+**Base route:** `POST /api/sites/:site_id/ssh/regenerate` — scope `sites:write`, plus **edit** permission on the site. No request body.
+
+Rotates the site's SSH/SFTP password. Host, port, username and host keys stay the same; open SSH/SFTP sessions are dropped. **The response never contains the password** — when the task finishes, read the new credentials from `GET /api/sites/:id` (`ssh`, `ssh_status`).
+
+Returns **`202`** `{ "task": { ... } }` — the task, in the shape of `GET /api/sites/:site_id/tasks/:id`; poll it until `status` is `OK` or `FAILED`. A `202` is also returned when the platform did not confirm the request (it may still have acted) — the task is the source of truth either way.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `service_suspended` | `402` | Site is dunning-suspended. |
+| `pending_delete` | `403` | Site is soft-deleted (see [Pending-delete lock](#pending-delete-lock)). Missing edit permission is `403` `{"errors":["Not Authorized"]}`. |
+| `not_provisioned` | `422` | The site has no SSH access to rotate. |
+| `ssh_regeneration_refused` | `422` | The rotation was refused. |
+| `ssh_regeneration_in_progress` | `409` | A regeneration is already running; the body carries its `task` (when one exists). |
+| `node_maintenance` / `node_offline` | `409` | The site's server is under maintenance or offline; nothing changed. See [Node status](#node-status). When the refusal comes after the request was accepted, the body carries the `task` (status `CANCELLED`) instead of `node_status`. |
+| `rate_limited` | `429` | Regenerated within the last 5 minutes. Body adds `retry_after` (seconds), also sent as a `Retry-After` header. |
+| `computestacks_unavailable` | `503` | The platform backend could not be reached; nothing changed. |
+
+```bash
+curl -X POST -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_ID" \
+  https://my.cloudpress.com/api/sites/$SITE_ID/ssh/regenerate
+```
+
+---
+
+### Node status
+
+The sites list and `GET /api/sites/:id` carry `node_status`, and several per-site actions refuse with it. Shape:
+
+```json
+{ "state": "maintenance", "since": "2026-11-03T08:00:00Z", "planned": true,
+  "message": "Planned maintenance", "operations": { "power": "deferred", "backup": "refused", ... } }
+```
+
+| Field | Notes |
+|---|---|
+| `state` | `online`, `maintenance` or `offline`. |
+| `since` | ISO 8601 or `null`. |
+| `planned` | Boolean. |
+| `message` | Plain-text operator notice or `null`. **Escape it when rendering.** |
+| `operations` | Always carries these seven keys — `power`, `backup`, `restore`, `export`, `scale`, `bastion_password_reset`, `config_changes` — each `available`, `deferred` or `refused`. |
+
+**Refusal.** An action whose operation is `refused` answers **`409`**:
+
+```json
+{ "errors": ["..."], "code": "node_maintenance", "node_status": { ... } }
+```
+
+`code` is `node_maintenance` or `node_offline`. Gated in this file: backup create and delete (`backup`), backup export request (`export`; not the status read), restore (`restore`), SSH regeneration (`bastion_password_reset`), restart (`power`), and — requiring `state` `online` — SSO list and generate. Retry once `node_status.state` is `online`. Restart is the one `deferred` case: it returns `202` with `deferred: true` instead of refusing during maintenance (see [Sites / Restart](#sites--restart)). The platform can also refuse after answering `202`; the task is then `CANCELLED` with the reason.
 
 ---
 
@@ -429,11 +504,11 @@ missing value is `null`, never an absent key.
 | `dns.all_verified` | Boolean | All three of the above. |
 | `dns.locally_checked` | Boolean | `true` when the verdict on file is a local prediction rather than a provider answer. This is the distinction `verdict: "unknown"` collapses. |
 | `dns.checked_at` | String (ISO 8601) \| `null` | When the verdict on file was last stamped — **not** evidence a provider answered. Provisioning and a primary-domain promotion also stamp it, from a purely local prediction, and one path stamps it even when no verdict was resolved at all. **Do not read a non-null `checked_at` as "the provider has checked"** — use `dns.locally_checked` above, which is the field that actually separates the two. |
-| `sender_identity.from_email` | String \| `null` | Effective `From:` address, composed as `from_local_part@dkim_domain`. **`null` until `dkim_domain` is set** — it is never composed from the site's primary domain, and the two differ while a DKIM key rotation is in flight. |
+| `sender_identity.from_email` | String \| `null` | Effective `From:` address, composed as `from_local_part@dkim_domain`. **`null` until `dkim_domain` is set** — it is never composed from the site's primary hostname: `dkim_domain` is the registrable apex (`www.example.com` reports `example.com`), and the two also differ while a DKIM key rotation is in flight. |
 | `sender_identity.from_local_part` | String | Effective local part, defaults applied — `noreply` when no override is stored. Never `null`. |
 | `sender_identity.from_name` | String | Effective display name, defaults applied: the stored override, else the site name, with control characters replaced by spaces, whitespace collapsed, and truncated to 255 bytes. Never `null`. |
 | `sender_identity.mail_from_local_part` `sender_identity.mail_from_name` | String \| `null` | The **stored overrides only** — `null` when the default is in force. These are the two values `PATCH .../mail/settings` writes; the `from_*` pair above is what is actually used. |
-| `sender_identity.dkim_domain` | String \| `null` | Domain whose DKIM key signs this site's mail. |
+| `sender_identity.dkim_domain` | String \| `null` | Domain whose DKIM key signs this site's mail — the registrable apex of the site's domain (`www.example.com` reports `example.com`), not the primary hostname. |
 | `suspension.suspended` | Boolean | Outbound mail is currently held. |
 | `suspension.abuse` / `suspension.system` | Boolean | Which kind of hold. `system` is a platform billing/lifecycle hold — `reason` is `Payment overdue` or `Site deleted`; `abuse` is anything else. Both are `false` when not suspended. |
 | `suspension.reason` | String \| `null` | Human-readable hold reason. |
@@ -691,6 +766,8 @@ curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_I
 ### Sites / SSO
 
 **Base route:** `/api/sites/:site_id/sso` — **OAuth-blocked** (session/API-key only).
+
+Both endpoints answer **`409`** `node_maintenance` / `node_offline` unless the site's server is `online`, because WordPress cannot be reached otherwise (see [Node status](#node-status)).
 
 #### GET .../sso — list WordPress users
 ```json

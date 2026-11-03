@@ -60,7 +60,7 @@ The event name is delivered in the `action` field; the resource block (`site`, `
 - **Redemption recovery emits `restored`, not `renewed`.** The restore-then-renew path deliberately suppresses the renew hook, so the expiry advance it performs fires nothing; the single `restored` event covers it (and its `price` is the combined restore + renewal amount). Only the **at-risk** recovery renew — where the domain never entered redemption — leaves the hook armed and fires `renewed`. A biller that reconciles renewals on `renewed` alone will miss every redemption recovery.
 - **Entering redemption emits `redemption`, not `expired`.** A single registry sync that moves a domain straight from `OK` to `[EXPIRED, PENDING_DELETE]` emits **`redemption` only** — the `expired` hook is gated off whenever redemption is being entered in that same sync, so one transition yields one event rather than two. Do not treat `expired` as a prerequisite for `redemption`; a domain can reach redemption having never fired `expired`.
 
-Status/expiry domain events (`registered`, `transferred_in`, `renewed`, `expired`) are claimed single-winner — the registration records the last lifecycle event it emitted and a given logical event can only be claimed once — so concurrent registry syncs emit each of them exactly once. `auto_renew_enabled`/`auto_renew_disabled` are at-least-once (a rare duplicate is accepted) and also send the workspace's billing owner an email. All domain hooks are fully rescued — a webhook failure never rolls back or aborts the domain operation.
+Status/expiry domain events (`registered`, `transferred_in`, `renewed`, `expired`) are claimed single-winner — the registration records the last lifecycle event it emitted and a given logical event can only be claimed once — so concurrent registry syncs emit each of them exactly once. `auto_renew_enabled`/`auto_renew_disabled` are at-least-once (a rare duplicate is accepted) and also send the workspace's billing owner an email — except when the change is an automatic dunning lock or its release, which fires the webhook but sends no per-domain email. A registration in the `domain_import_held` state (the hold that also makes the API refuse changes to it) emits no domain webhook and no email while it is held; an event that would have fired is skipped, not queued for later. All domain hooks are fully rescued — a webhook failure never rolls back or aborts the domain operation.
 
 ### cPanel account events
 
@@ -235,7 +235,7 @@ subscription, and none of the site payload's CDN/infrastructure fields.
 | `cpanel_username` | String | The `:username` segment on every `/api/cpanel_accounts` route. |
 | `primary_domain` | String / null | The account's main domain. |
 | `account` | Object | `{ id, name }` — the **owning** account, unless overridden by the sub-account rule below. |
-| `subscription` | Object | **Omitted entirely** when the account has no subscription (a migrated account never billed through CloudPress) — absent, not `null`. When present: `{ id, status, price: { amount_cents, term }, product: { id, name } }`. Like the site `price`, it has **no** `currency` field. |
+| `subscription` | Object | **Omitted entirely** when the account has no subscription (an account that is not billed through CloudPress) — absent, not `null`. When present: `{ id, status, price: { amount_cents, term }, product: { id, name } }`. Like the site `price`, it has **no** `currency` field. |
 
 There is no `price` block on this payload — a cPanel event never carries a
 per-event amount.

@@ -5,7 +5,7 @@
 ---
 
 Every endpoint here is nested under `/api/mailspace/:mailspace_id/…`, where
-`:mailspace_id` is the mailspace guid (a UUID), and all of them run the same six
+`:mailspace_id` is the mailspace guid (a UUID), and all of them run the same seven
 gates in this order before the action does anything:
 
 1. **`503`** `stalwart_unavailable` — mail server not configured.
@@ -13,15 +13,19 @@ gates in this order before the action does anything:
    credential. The two are deliberately indistinguishable.
 3. **`403`** `not_authorized` — decided on the HTTP verb: `GET`/`HEAD` always pass,
    anything else needs edit permission on the mailspace's own workspace.
-4. **`403`** `mailspace_suspended` — staff block or dunning hold. **Not verb-gated:
+4. **`503`** `mailspace_server_mismatch` — the mailspace cannot currently be reached
+   on the mail platform ("This Mailspace account is temporarily unavailable. Please
+   contact support."). **Not verb-gated: reads are refused too**, and retrying does not
+   clear it.
+5. **`403`** `mailspace_suspended` — staff block or dunning hold. **Not verb-gated:
    reads are refused too.**
-5. **`403`** `pending_delete` — soft-deleted mailspace; verb-gated like #3, so reads
+6. **`403`** `pending_delete` — soft-deleted mailspace; verb-gated like #3, so reads
    stay available for the whole retention window.
-6. **`409`** `not_provisioned` — the mailspace is not in the mail server yet
-   ("This mailspace is not provisioned yet. Complete domain verification first.").
+7. **`409`** `not_provisioned` — the mailspace is not in the mail server yet
+   ("This Mailspace account is not provisioned yet. Complete domain verification first.").
 
 Per-endpoint sections below list only the codes that are **specific to that
-endpoint**; assume the six above everywhere. The envelope is
+endpoint**; assume the seven above everywhere. The envelope is
 `{"errors": ["…"], "code": "…"}`, and **error messages are always English
 regardless of `Accept-Language`** — branch on `code`, never on the message text.
 
@@ -154,7 +158,7 @@ that was established and nothing else, both values lowercased.
 failed.** All three are live reads, and a read that could not be made answers **`503`**
 `aliases_unavailable` instead — so this code never stands in for "we could not ask". That
 matters most on the first check: an unreachable mail server used to make the domain gate
-report *"`example.com` isn't one of this mailspace's domains. Add the domain first"*, a
+report *"`example.com` isn't one of this Mailspace account's domains. Add the domain first"*, a
 confident and actionable-looking claim about the customer's own configuration that the
 platform was in no position to make.
 
@@ -353,7 +357,8 @@ otherwise accept the create and discard the unresolvable member without saying s
 
 **Codes:** **`400`** `email_blank`, **`400`** `name_blank`, **`422`**
 `group_create_failed`. That one code covers four distinct situations: a domain that is
-not in this mailspace; an address already in use anywhere in the mailspace namespace;
+not in this mailspace; the group's address, or any alias sent with it, already in use by a mailbox, group or
+mailing list in the mailspace;
 a submitted member that is not a mailbox here; and a mail-server read failure during
 the pre-write member check ("We couldn't verify the selected members just now"). The
 message distinguishes them; the code does not.
@@ -511,8 +516,8 @@ Scope `mailspace:write`. Returns **`201`** with the same body as show.
 | `members` | `Array<String>` | No | Recipients. **Outside addresses are allowed** and are not validated. Blank entries discarded. |
 
 **Codes:** **`400`** `email_blank`, **`400`** `name_blank`, **`422`**
-`mailing_list_create_failed` (an address whose domain is not in this mailspace, or one
-already in use in the mailspace namespace).
+`mailing_list_create_failed` (an address whose domain is not in this mailspace, or the list's
+address or any alias sent with it already in use in the mailspace).
 
 **The `201` body is a read-back and can be degenerate**, for the same reason as groups.
 If it misses you still get **`201`** with `"id": null` and `"aliases": []`, but here

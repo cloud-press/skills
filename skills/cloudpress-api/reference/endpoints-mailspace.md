@@ -29,34 +29,35 @@ could be checked.
 
 ## The inherited gate chain
 
-Every endpoint in this file runs the same six gates, in this order, before its own
+Every endpoint in this file runs the same seven gates, in this order, before its own
 logic. Per-endpoint sections below name only the codes that are **specific to that
-endpoint** — assume all six apply unless the section says otherwise.
+endpoint** — assume all seven apply unless the section says otherwise.
 
 | # | Status | `code` | Cause |
 |---|---|---|---|
 | 1 | **503** | `stalwart_unavailable` | The mail server is not configured. |
 | 2 | **404** | *(empty body)* | The mailspace GUID is unknown **or** not reachable by this credential — deliberately indistinguishable, so the endpoint cannot be used to probe which GUIDs exist. |
 | 3 | **403** | `not_authorized` | Decided on the HTTP verb: `GET` and `HEAD` always pass; every other method needs edit permission on the mailspace's **own** workspace (not the one in `X-Auth-Account`). |
-| 4 | **403** | `mailspace_suspended` | Staff block or dunning hold — `{"errors":["This mailspace is on hold and cannot be modified. Please contact support."],"code":"mailspace_suspended"}`. Edit permission does not override it. **Not verb-gated, unlike gates 3 and 5: reads are refused too**, despite the message saying "cannot be modified". |
-| 5 | **403** | `pending_delete` | Soft-deleted mailspace — `{"errors":["This mailspace is scheduled for deletion and cannot be modified. Restore it first."],"code":"pending_delete"}`. Verb-gated like gate 3, so **reads stay available for the whole retention window**. |
-| 6 | **409** | `not_provisioned` | The mailspace is not in the mail server yet — `{"errors":["This mailspace is not provisioned yet. Complete domain verification first."],"code":"not_provisioned"}`. |
+| 4 | **503** | `mailspace_server_mismatch` | This mailspace cannot currently be reached on the mail platform — `{"errors":["This Mailspace account is temporarily unavailable. Please contact support."],"code":"mailspace_server_mismatch"}`. **Not verb-gated: reads are refused too**, and nothing is read from or written to the mailspace. A local check, so it answers immediately; retrying does not clear it — it needs support. The message never names a host. |
+| 5 | **403** | `mailspace_suspended` | Staff block or dunning hold — `{"errors":["This Mailspace account is on hold and cannot be modified. Please contact support."],"code":"mailspace_suspended"}`. Edit permission does not override it. **Not verb-gated, unlike gates 3 and 6: reads are refused too**, despite the message saying "cannot be modified". |
+| 6 | **403** | `pending_delete` | Soft-deleted mailspace — `{"errors":["This Mailspace account is scheduled for deletion and cannot be modified. Restore it first."],"code":"pending_delete"}`. Verb-gated like gate 3, so **reads stay available for the whole retention window**. |
+| 7 | **409** | `not_provisioned` | The mailspace is not in the mail server yet — `{"errors":["This Mailspace account is not provisioned yet. Complete domain verification first."],"code":"not_provisioned"}`. |
 
-**Gate 4 does not fire on a soft-deleted mailspace.** It short-circuits when the
-mailspace is pending deletion, leaving gate 5 to answer. A soft-deleted mailspace that
+**Gate 5 does not fire on a soft-deleted mailspace.** It short-circuits when the
+mailspace is pending deletion, leaving gate 6 to answer. A soft-deleted mailspace that
 is *also* on a staff hold therefore returns `pending_delete`, never
-`mailspace_suspended`.
+`mailspace_suspended`. Gate 4 has no such exemption.
 
 ### Two endpoints in this file break the chain
 
-- **[Mailspace Purge](#mailspace-purge) does not apply gate 5.** Being soft-deleted is
+- **[Mailspace Purge](#mailspace-purge) does not apply gate 6.** Being soft-deleted is
   the *precondition* for a purge, not a refusal. Every other write in this file is
   refused for the whole retention window; this one is the single write that stays
-  reachable. Gate 6 still applies (see that section for the dead end it creates).
+  reachable. Gates 4 and 7 still apply (see that section for the dead end it creates).
 - **[Primary Domain Verification](#primary-domain-verification) does not apply gate
-  6.** It runs before the mailspace exists on the mail server — it is the step that
+  7.** It runs before the mailspace exists on the mail server — it is the step that
   *makes* provisioning possible, so `not_provisioned` would refuse the only endpoint
-  that can clear it. All five other gates apply, and it substitutes its own **409**
+  that can clear it. All six other gates apply, and it substitutes its own **409**
   `already_provisioned` for the opposite condition.
 
 Nothing else in this file skips a gate.
@@ -105,7 +106,7 @@ is a **404** `unknown_domain` where `.../domains/www.example.com` would have res
 Send the bare, exact FQDN.
 
 Any `?domain=` value the mailspace does not own is **404**
-`{"errors":["That domain is not on this mailspace."],"code":"unknown_domain"}` — it does
+`{"errors":["That domain is not on this Mailspace account."],"code":"unknown_domain"}` — it does
 **not** fall back to the primary domain. A typo returns 404 rather than the primary's
 records under the wrong name.
 
@@ -125,9 +126,11 @@ curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_I
   "primary_domain": "example.com",
   "domains": [
     { "name": "example.com", "description": null, "state": "primary",
-      "verified": true, "dns_state": "managed" },
+      "verified": true, "dns_state": "managed", "dns_setup": null,
+      "conflicts": [], "released": [] },
     { "name": "second.example", "description": "Trading name",
-      "state": "served", "verified": true, "dns_state": "setup_needed" }
+      "state": "served", "verified": true, "dns_state": "setup_needed",
+      "dns_setup": null, "conflicts": [], "released": [] }
   ],
   "pending_domains": [
     { "name": "third.example", "description": null, "state": "pending_verification",
@@ -159,15 +162,28 @@ curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_I
 | `description` | String / null | Free text from the mail server. Explicit **`null`** when unset. |
 | `state` | String | `primary` for the mailspace's own domain, `served` for a verified secondary. Those are the only two values this shape emits. |
 | `verified` | Boolean | Always `true` here — a domain only reaches this shape by being live on the mail server. |
-| `dns_state` | String | `managed`, `setup_needed` or `manual`. See below. |
+| `dns_state` | String | `managed`, `setup_needed`, `manual`, `mx_conflict`, `mx_missing` or `mx_backup`. See below. |
+| `dns_setup` | String / null | How the domain's DNS connection stands: `deferred` (the customer chose to set DNS up later), `pending_choice` (added through the control panel and not yet connected), or **`null`** (a domain added through this API, or one whose connection has been decided). Additive: it never changes `dns_state`. |
+| `conflicts` | `Array<Object>` | Always present; `[]` unless CloudPress hosts the zone. See [Conflicts and released records](#conflicts-and-released-records). |
+| `released` | `Array<Object>` | Always present; `[]` unless CloudPress hosts the zone. Same section. |
 
-`dns_state` values, in the order they are decided:
+`dns_state` values:
 
 | Value | Meaning |
 |---|---|
 | `managed` | CloudPress hosts this domain's DNS zone and writes the mail records itself. Nothing for the customer to publish. |
-| `setup_needed` | External DNS, and the last probe found required records missing. |
+| `setup_needed` | External DNS, and the last probe found records missing. |
 | `manual` | External DNS, with nothing known to be outstanding. Note this is also the value **before any probe has ever run** — it is not proof the records are live. |
+| `mx_conflict` | Mail is not reaching CloudPress: another MX record ties or outranks ours. On a hosted zone this is read from the zone's own records; on external DNS, from the last probe. |
+| `mx_missing` | A zone CloudPress hosts has no MX record pointing at CloudPress. |
+| `mx_backup` | CloudPress is the primary MX and a lower-priority backup MX is also published. |
+
+**The three `mx_*` values narrow the first three, they are not additions beside them** —
+a domain that used to read `managed` or `setup_needed` can now read one of them. **A
+client switching on `dns_state` needs a default branch.** An MX that delivers to
+CloudPress under a name other than the canonical exchange is deliberately *not* a
+`dns_state` value (it reads `managed` or `manual`); that nuance is on the MX row's
+`status` and `notes` in `GET .../domains/dns`.
 
 **Pending-domain shape** (`pending_domains[]`, and the `domain` object on show/create
 when the domain is parked):
@@ -278,7 +294,7 @@ placeholder.
 Endpoint-specific codes: **404** `unknown_domain`; **409** `domain_pending_verification`
 (the domain is parked — there is nothing on the mail server to patch); **422**
 `domain_update_failed`, which also covers a domain that has since left this mailspace
-(`"… is no longer on this mailspace — refresh the page."`). The two-meaning **503**
+(`"… is no longer on this Mailspace account — refresh the page."`). The two-meaning **503**
 described under show applies here too.
 
 #### DELETE /api/mailspace/:mailspace_id/domains/:name — remove a secondary domain
@@ -309,19 +325,24 @@ hosts the domain's DNS zone *and* that zone is live enough to be written to; a h
 zone that cannot be written to reads as `false`, so the customer still gets an
 actionable checklist rather than "managed, nothing to do".
 
-`managed: true` — reference only, no per-record status:
+`managed: true` — reference only, no per-record status (the one verdict it does carry
+is `mx`):
 
 ```json
 {
   "domain": "example.com",
   "managed": true,
+  "conflicts": [],
+  "released": [],
   "checked_at": null,
   "all_detected": null,
   "records": [
-    { "type": "MX", "name": "example.com", "value": "mail.example.com",
+    { "type": "MX", "name": "example.com",
+      "value": "<shared mail exchange host, from the response>",
       "priority": 10, "purpose": "Mail delivery",
       "optional": false, "placeholder": false }
-  ]
+  ],
+  "mx": { "status": "ok", "found": null }
 }
 ```
 
@@ -331,20 +352,24 @@ actionable checklist rather than "managed, nothing to do".
 {
   "domain": "second.example",
   "managed": false,
+  "conflicts": [],
+  "released": [],
   "checked_at": "2026-08-19T14:02:11Z",
   "detected": 7,
   "total": 8,
   "all_detected": false,
   "records": [
-    { "type": "MX", "name": "second.example", "value": "mail.second.example",
+    { "type": "MX", "name": "second.example",
+      "value": "<shared mail exchange host, from the response>",
       "priority": 10, "purpose": "Mail delivery",
       "optional": false, "placeholder": false,
-      "status": "ok", "found": null },
+      "status": "ok", "found": null, "notes": [] },
     { "type": "CNAME", "name": "webmail.second.example",
       "value": "<shared autoconfig host, from the response>",
       "priority": null, "purpose": "Webmail",
       "optional": false, "placeholder": false,
-      "status": "mismatch", "found": "webmail.someone-else.example" }
+      "status": "mismatch", "found": "webmail.someone-else.example",
+      "notes": [] }
   ],
   "caa": { "status": "ok" }
 }
@@ -359,20 +384,23 @@ actionable checklist rather than "managed, nothing to do".
 | `all_detected` | Boolean / null | Explicit **`null`** on `managed: true`. On `managed: false`, `true` only when `total` is non-zero and every required row is `ok`. |
 | `records` | `Array<Object>` | See the row fields below. |
 | `caa` | Object | **Absent** on `managed: true`. On `managed: false` it is `{ "status": … }` and nothing else. |
+| `mx` | Object | **Present on `managed: true` only** (absent on `managed: false` — there the MX row's own `status` carries the verdict). `{ "status", "found" }`: `status` is `ok`, `suboptimal`, `warning`, `mismatch` or `missing`, read off the zone's own records rather than a probe, so it is present even though no probe has ever run. CloudPress adds its MX alongside the customer's and removes nothing, so a foreign MX with a lower preference number can take every message from a zone CloudPress hosts — this is where that shows. `found` is the whole live MX set as `"<preference> <host>"` pairs joined by `", "`, and `null` when `status` is `ok` or `missing`. |
+| `conflicts` / `released` | `Array<Object>` | Both shapes. See [Conflicts and released records](#conflicts-and-released-records). |
 
 Record row fields:
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `type` | String | `MX`, `A`, `AAAA`, `TXT` or `CNAME`. |
+| `type` | String | `MX`, `A`, `AAAA`, `TXT` or `CNAME`. `SRV` rows (and a `TXT` row at `_smtp._tls`, purpose `TLS reporting`) appear **only** when the customer has switched on the optional extra records for that domain in the control panel; there is no API to switch them on. An `SRV` row's `value` is the whole `"priority weight port target"` string and its `priority` is that first number. |
 | `name` | String | The fully-qualified owner name to create the record at. |
 | `value` | String | The value to publish. |
 | `priority` | Integer / null | `10` on the MX row; explicit **`null`** on every other type. |
 | `purpose` | String | Human label for the row, e.g. `Mail delivery`, `SPF – authorised senders`, `DKIM – message signing`, `Webmail`, `Outlook autodiscover`. Display text — do not key logic on it. |
-| `optional` | Boolean | `true` on the IPv6 `AAAA` row only. Optional rows are shown with their own status but never gate `all_detected`: a domain reachable over IPv4 is working mail. |
+| `optional` | Boolean | `true` on the IPv6 `AAAA` row, the `autoconfig` and `autodiscover` `CNAME` rows, and any extra-record row. Optional rows are shown with their own status but never count toward `detected` / `total` or gate `all_detected`: a domain reachable over IPv4 is working mail, and the client-configuration records only save a customer typing server settings by hand. The `webmail` `CNAME` is **not** optional — without it the domain has no webmail. |
 | `placeholder` | Boolean | `true` when the DKIM `value` is an instructional stand-in rather than a real signing key (the mail server's zone could not be read, or the mailspace is not provisioned). **Never publish a row with `placeholder: true`** — re-request until it is `false`. |
-| `status` | String | `managed: false` only — `ok`, `mismatch`, `missing`, or `unchecked` (no probe has covered this row yet). |
-| `found` | String / null | `managed: false` only. The live value that was seen instead. Non-null on `mismatch`; **`null`** on `ok`, `missing` and `unchecked`. |
+| `status` | String | `managed: false` only — `ok`, `suboptimal`, `warning`, `mismatch`, `missing`, `propagating`, `unknown` or `unchecked` (no probe has covered this row yet). `warning` and `suboptimal` are **MX-only**: `warning` means CloudPress is the primary MX and a lower-priority backup MX is also published; `suboptimal` means the MX delivers to CloudPress under a name other than the canonical exchange, so the domain earns no DANE. Both are working domains and **count as detected**. `propagating` means public DNS still answers wrongly but the domain's own nameservers already serve the expected record — it does **not** count as detected yet. `unknown` means the lookup for that row could not be read, which is not the same as `missing`. A client switching on `status` needs a default branch. |
+| `found` | String / null | `managed: false` only. The live value that was seen instead (an MX row's value is preference-prefixed). Non-null on `mismatch` and on a non-`ok` MX verdict; **`null`** on `ok`, `missing`, `unknown` and `unchecked`. |
+| `notes` | `Array<String>` | `managed: false` only. **Always present**, `[]` when empty. Improvements on offer, independent of `status`: `legacy_target`, `resolves_to_us`, `backup_mx`. The set may grow — branch with a default. |
 
 **`caa.status`** is advisory and gates nothing — it is deliberately outside `records`
 and outside `detected`/`total`, because a domain with no CAA record at all is correctly
@@ -387,8 +415,24 @@ request, so no CA name is fixed in this contract.
 MX at the domain, an `A` and an optional `AAAA` at the mail host, a `TXT` SPF record at
 the domain, a `TXT` DMARC record at `_dmarc.`+the domain, one `TXT` DKIM row per signing
 key (or a single placeholder DKIM row), and three `CNAME` rows for webmail, email-client
-autoconfiguration and Outlook autodiscover. The DKIM row count therefore varies with how
+autoconfiguration and Outlook autodiscover — plus the opt-in extra rows described under
+`type` when the customer has enabled them. The DKIM row count therefore varies with how
 many keys the mail server holds.
+
+#### Conflicts and released records
+
+Both arrays are additive to `dns_state` (which they never change) and are `[]` unless
+CloudPress hosts the domain's zone. They report what the last automatic DNS pass left for
+the customer to decide:
+
+| Array | Element | Meaning |
+|---|---|---|
+| `conflicts` | `{ "type", "name", "expected", "found", "record_guids" }` | A name CloudPress's mail records need is occupied by a record CloudPress did not write, so CloudPress's own record is not there. `record_guids` is an array. |
+| `released` | `{ "type", "name", "ours", "found", "record_guid" }` | A record CloudPress wrote that the customer then edited (`found` is their value) or deleted (**`found` is `null`**). CloudPress no longer manages it, and a released DKIM record pauses key rotation. |
+
+The control panel offers the replace or restore for each entry; there is no API call that
+resolves one. An empty array is not proof the zone is correct — it means the last pass
+recorded nothing to decide.
 
 **Publish `value` verbatim; do not hardcode any of these values.** The DKIM, SPF and
 DMARC values are read live from the mail server on every request — the DKIM key rotates,
@@ -414,14 +458,19 @@ curl -X POST -H "Authorization: Bearer $CLOUDPRESS_TOKEN" \
 ```
 
 **Synchronous.** The lookups run inline and the **`200`** carries the fresh result —
-there is no `202`, no task, and nothing to poll. Same body as `GET .../domains/dns`.
-A successful probe also updates the domain's `dns_state` (`manual` once every required
-row is `ok`, `setup_needed` otherwise), so a following domains index reflects it.
+there is no `202`, no task, and nothing to poll. Same body as `GET .../domains/dns` apart from the differences noted below.
+A successful probe also updates the domain's `dns_state` (`manual` once every
+non-optional row is detected, `setup_needed` otherwise, or one of the `mx_*` values), so a
+following domains index reflects it. The row `status`, `found` and `notes` vocabulary is
+the same as on `GET .../domains/dns`.
 
 **A managed domain short-circuits with `records: []`.** This is the one place the two
 endpoints differ: `GET .../domains/dns` returns the full reference list for a managed
 domain, while `dns_check` returns `{"domain":…,"managed":true,"checked_at":null,"all_detected":null,"records":[]}`
-and runs no lookups. Fetch the record list from `GET .../domains/dns`, not from here.
+and runs no lookups; it also carries `"mx": {"status": null, "found": null}`, because no
+verdict is computed here. Fetch the record list and the `mx` verdict from
+`GET .../domains/dns`, not from here. (`dns_check` carries no `conflicts` or `released`
+array — those are on `GET .../domains/dns`.)
 
 **Rate limit: one probe per mailspace per domain per 5 minutes.** Exceeding it is
 **429** `{"errors":["DNS for <domain> was checked recently. Try again in a few minutes."],"code":"rate_limited"}`.
@@ -431,7 +480,13 @@ never blocks another on the same mailspace; and the managed short-circuit is eva
 window immediately, so a retry after a resolver blip is not locked out.
 
 Endpoint-specific codes: **404** `unknown_domain`; **429** `rate_limited`; **422**
-`dns_check_failed` (the probe itself could not complete).
+`dns_check_failed` (the probe itself could not complete); **503** `dns_unreadable`.
+
+**`dns_unreadable` is a read failure, not a verdict.** It means the lookups for a required
+record could not be performed (a resolver error or timeout), so no checklist is returned
+at all — in particular it does **not** mean the records are missing. Nothing about the
+domain was changed and no stored result was overwritten; retry. The rate-limit window is
+released on this failure too, so an immediate retry is not locked out.
 
 ---
 
@@ -450,8 +505,8 @@ normalized the same way as the `:name` segment on the domains routes.
 
 All three resolve a **pending** row only. A name that is not parked on this mailspace —
 including one that is already served — is **404**
-`{"errors":["No domain is awaiting verification under that name on this mailspace."],"code":"unknown_domain"}`.
-All six gates apply to all three verbs, so a soft-deleted mailspace still serves the
+`{"errors":["No domain is awaiting verification under that name on this Mailspace account."],"code":"unknown_domain"}`.
+All seven gates apply to all three verbs, so a soft-deleted mailspace still serves the
 `GET` and refuses the `POST`/`DELETE` with `pending_delete`.
 
 #### GET .../domains/:domain_name/verification — challenge and state
@@ -544,11 +599,11 @@ resource, verb-dispatched on one path, for the mailspace's **own** domain. This 
 pre-provisioning step a purchase lands in when the workspace was not already the
 registrar of record for the domain it bought mail on.
 
-**This is the one place in this file where gate 6 (`not_provisioned`) does not apply**
-— it is the endpoint that gate sends an unprovisioned mailspace to. Gates 1–5 all
+**This is the one place in this file where gate 7 (`not_provisioned`) does not apply**
+— it is the endpoint that gate sends an unprovisioned mailspace to. Gates 1–6 all
 apply. The inverse condition has its own answer: on an already-provisioned mailspace
 every verb returns **409**
-`{"errors":["This mailspace is already set up — its domain needs no verification."],"code":"already_provisioned"}`.
+`{"errors":["This Mailspace account is already set up — its domain needs no verification."],"code":"already_provisioned"}`.
 
 | Verb | Meaning |
 |---|---|
@@ -658,7 +713,7 @@ grace period. It is infrastructure only: billing was already cancelled when the
 mailspace was soft-deleted, so no refund or credit is issued here.
 
 **Required state: the mailspace must already be soft-deleted.** This is the endpoint
-where [gate 5 (`pending_delete`)](#the-inherited-gate-chain) does not apply — being
+where [gate 6 (`pending_delete`)](#the-inherited-gate-chain) does not apply — being
 pending deletion is the precondition, not a refusal, which makes this the only write in
 this file that stays reachable during the retention window. Soft-delete first with
 [`DELETE /api/mailspace/:id`](endpoints-orders.md#mailspace); purge only skips the wait.
@@ -687,17 +742,17 @@ Endpoint-specific codes:
 
 | Status | `code` | Cause |
 |---|---|---|
-| **409** | `not_pending_deletion` | `{"errors":["This mailspace is not scheduled for deletion. Delete it first, then purge."],"code":"not_pending_deletion"}`. Two causes, same answer: the mailspace is live, or a restore committed underneath the purge. In both cases **nothing was purged and the mailspace is still there** — it is safe to treat this as a no-op. |
+| **409** | `not_pending_deletion` | `{"errors":["This Mailspace account is not scheduled for deletion. Delete it first, then purge."],"code":"not_pending_deletion"}`. Two causes, same answer: the mailspace is live, or a restore committed underneath the purge. In both cases **nothing was purged and the mailspace is still there** — it is safe to treat this as a no-op. |
 | **422** | `purge_failed` | The teardown could not complete. The mailspace still exists. |
 
 Two gate interactions specific to this endpoint:
 
-- **Gate 4 (`mailspace_suspended`) is still reachable, but only on the way to a
+- **Gate 5 (`mailspace_suspended`) is still reachable, but only on the way to a
   `409`.** It short-circuits for a pending-deletion mailspace, so a purge that is
   otherwise valid never hits it; a *live* mailspace on a staff or dunning hold answers
   `403` `mailspace_suspended` here rather than `409` `not_pending_deletion`. Either way
   nothing is purged.
-- **Gate 6 (`not_provisioned`) still applies**, and it creates a dead end: a mailspace
+- **Gate 7 (`not_provisioned`) still applies**, and it creates a dead end: a mailspace
   that was soft-deleted while still unprovisioned answers **409** `not_provisioned` on
   this path, and `DELETE .../domain_verification` answers **403** `pending_delete`. Such
   a mailspace cannot be purged or cancelled through the API — it has to wait out the

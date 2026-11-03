@@ -8,7 +8,7 @@
 
 #### Per-site: `/api/sites/:site_id/tasks`
 - `GET .../tasks` — up to 100 most recent (bare array). Scope `sites:read`.
-- `GET .../tasks/:filter/filter` — filter by `OK`, `PENDING`, `RUNNING`, `CANCELLED`, `PAUSED`, `FAILED`, `TODAY`. An **unrecognized value does not error** — it falls through to the same unfiltered 100-most-recent list, so a typo returns a plausible-looking wrong answer. Check the `status` values you get back.
+- `GET .../tasks/:filter/filter` — filter by `OK`, `PENDING`, `RUNNING`, `CANCELLED`, `PAUSED`, `FAILED`, `TODAY` (case-insensitive; newest first, still capped at 100). An **unrecognized value does not error** — it falls through to the same unfiltered 100-most-recent list, so a typo returns a plausible-looking wrong answer. Check the `status` values you get back.
 - `GET .../tasks/:id` — one task. 404 → `{"errors":["Unknown task"],"code":"unknown_task"}`.
 ```json
 { "id": 123, "name": "site:create", "data": "...", "labels": {}, "status": "OK",
@@ -50,11 +50,10 @@ representation, so it applies identically to the MCP `list_site_tasks` tool.
 undeclared endpoint fail-closes for any OAuth token: **`403`**
 `{"error":"insufficient_scope","error_description":"endpoint not available via OAuth"}`.
 
-- `GET /api/tasks` — tasks from the last 3 days (scoped to account if `X-Auth-Account` set,
-  otherwise the credential's user across all their accounts). The window is a comparison
+- `GET /api/tasks` — tasks from the last 3 days, most recently updated first, wrapped as `{ "tasks": [ … ] }` with each element shaped like the `task` object below. Not capped and not paginated. Scoped to the account if `X-Auth-Account` is set (tasks of any user in that account), otherwise the credential's user across all their accounts. The window is a comparison
   on `start_on`, so a task whose `start_on` is null **never appears here at all**,
   regardless of age — use the per-site route if you need those.
-- `GET /api/tasks/:id`:
+- `GET /api/tasks/:id` — a task outside the credential's scope answers **`404`** with an empty body. Unlike the per-site shape, `start_on` and `end_on` are always present here (`null` when unset), and `labels` and `performed_by` are not returned:
 ```json
 { "task": { "id": 123, "name": "site:create", "title": "Create Site", "status": "OK", "data": "...",
   "start_on": "...", "end_on": "...", "user": { "id": "<guid>", "email": "jane@example.com" },
@@ -79,10 +78,10 @@ hardcode key names — iterate the object and skip `total_storage`.
 
 ```json
 { "total_storage": 15.5,
-  "WordPress": { "cpu": 12.5, "storage": 8.3, "memory": 256.0 },
-  "<image-name>": { "cpu": 3.2, "storage": 2.1, "memory": 128.0 } }
+  "WordPress": { "cpu": 12.5, "storage": 8.3, "memory": 256 },
+  "<image-name>": { "cpu": 3.2, "storage": 2.1, "memory": 128 } }
 ```
-CPU = % of plan allocation; storage in GB; memory in MB. A redis container is omitted
+`cpu` and `storage` are decimals, `memory` is an integer. `cpu` and `memory` are read from the first container reported for that image, not summed; `total_storage` is the sum of the per-image `storage` values. A redis container is omitted
 unless the site's plan includes redis.
 
 **This endpoint has no error status.** It returns **`{}` with HTTP `200`** when the site
@@ -104,7 +103,7 @@ The `sites:read` scope is necessary but not sufficient.
 |-------|------|----------|-------|
 | `kind` | Array | Yes | `cpu`, `cpu_throttled`, `memory`, `memory_throttled`, `storage`. Empty → `422` `{"errors":["Invalid kind."]}`; unknown value → `422` `{"errors":["Invalid kind: ..."]}` |
 | `period_start` | Integer | Yes | Unix timestamp; must be within the last 1 month |
-| `period_end` | Integer | Yes | Unix timestamp; must also be within the last 1 month and `> period_start` |
+| `period_end` | Integer | Yes | Unix timestamp; must also be within the last 1 month and `> period_start` (`422` otherwise) |
 | `step` | String | No | Default `1m` |
 
 Error bodies use the `{"errors":[...]}` array shape: `422` for invalid `kind` or out-of-range period bounds; `502` `{"errors":["Error connecting to metric service"]}` / `{"errors":["Fatal error"]}` on upstream failure; a catch-all `400` `{"errors":["Fatal Error"]}` on unexpected errors.
@@ -121,36 +120,9 @@ each time-series metric is an **object keyed by container name**, whose values a
     "storage": 8.3 } } }
 ```
 A service can have several containers, so plan for more than one key under `cpu` /
-`memory` / `cpu_throttled` / `memory_throttled`. `storage` is the exception — always a
-single current value, and `period_*` / `step` do not affect it.
+`memory` / `cpu_throttled` / `memory_throttled`. `storage` is the exception — a
+single number rather than a series.
 
-Two consequences of the pass-through: unlike the realtime snapshot, **nothing is filtered
-here** — containers you cannot interact with, redis on a plan without redis, and data
-points predating the site's own creation all appear as the platform reported them.
-
----
-
-### Webhooks / Tasks
-
-**Base route:** `/api/webhooks/task` — async callback endpoint for task completion. This
-is *inbound to CloudPress* (infrastructure reporting a result), not your receiver.
-**OAuth-blocked.**
-
-- `GET /api/webhooks/task` — connectivity test; returns `{ "ip_address": "<request ip>" }`. No account header needed.
-- `POST /api/webhooks/task/:id` — update a task with a result. **Needs `X-Auth-Account`**, and
-  its absence is **not** handled: the task lookup goes through the account named by the
-  header, so omitting it fails with a **`500`**, not a clean `400`. Send the header.
-  ```json
-  { "data": "Task output or result payload", "success": true }
-  ```
-  | Param | Type | Required | Notes |
-  |-------|------|----------|-------|
-  | `data` | Any | No | Appended to the task's data |
-  | `success` | Boolean | No (but always send it) | `true` → `OK`; anything else, **including omitting it**, → `FAILED` |
-
-  `success` is **not validated**. An omitted `success` is cast as falsy and silently marks
-  the task **`FAILED`**, still returning `200` — there is no error to tell you the flag
-  never arrived.
-
-  Otherwise returns `200` (idempotent — duplicate callbacks are de-duplicated by digest),
-  regardless of whether the task ID exists.
+A consequence of the pass-through: unlike the realtime snapshot, **nothing is filtered
+here** — containers you cannot interact with and redis on a plan without redis appear
+as the platform reported them.

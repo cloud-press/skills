@@ -131,11 +131,11 @@ IPv4 address fails validation with `"Value is not a valid ipv6 address"`.
 | `4` | **MX** | `12` | **NS** |
 | `5` | Redirect | `13` | **SVCB** |
 | `6` | Flatten | `14` | **HTTPS** |
-| `7` | Site (pull zone) | `15` | TLSA |
+| `7` | Site (pull zone) | `15` | **TLSA** |
 
-The codes in **bold** — `0, 1, 2, 3, 4, 8, 9, 12, 13, 14` — are the ones the control
-panel offers when creating a record. The rest are platform-managed: `7` and `11` are
-locked against user edits, and `15` is written by automation. The model validates
+The codes in **bold** — `0, 1, 2, 3, 4, 8, 9, 12, 13, 14` — plus `15` (TLSA) are the ones
+customers can create. The rest are platform-managed: `7` and `11` are locked against user
+edits. The model validates
 `record_type` only as an integer `0`–`15`, so the API will attempt the others; it will
 not necessarily accept them, since the record is also pushed to the upstream DNS
 provider and a rejection there surfaces as a **`422`**.
@@ -154,9 +154,9 @@ of PATCH.
 |-------|------|----------|-------|
 | `record_type` | Integer | No | Code from the table above. **Omitting it silently creates an A record** (`0`) rather than erroring — always send it. Must be `0`–`15`. |
 | `ttl` | Integer | No | Defaults to `14400`. Must be `> 29` and `< 604800`. |
-| `value` | String | **Yes** | Record value/target. Required for every type except `7`, which is not user-creatable — treat it as always required. |
+| `value` | String | **Yes** | Record value/target. Required for every type except `7`, which is not user-creatable — treat it as always required. For `13` (SVCB) / `14` (HTTPS), the presentation form with a leading priority, e.g. `1 . alpn="h3,h2"`. For `15` (TLSA), the composed string `usage selector matching-type certificate-data`, e.g. `3 1 1 <hex>` — there are no separate TLSA fields on this endpoint. |
 | `name` | String | No | Subdomain or `@` |
-| `priority` | Integer | **Conditional** | **Required for `4` (MX) and `8` (SRV)**; `0`–`65535`. Omitting it on those types → `422`. |
+| `priority` | Integer | **Conditional** | **Required for `4` (MX) and `8` (SRV)**; `0`–`65535`. Omitting it on those types → `422`. For `13` / `14`, optional when `value` starts with the priority; otherwise send it and put only the remainder (`. alpn="h3,h2"`) in `value`. A leading priority in `value` that differs from a supplied `priority` → `422`. |
 | `weight` | Integer | **Conditional** | **Required for `8` (SRV)**; `0`–`100`. |
 | `port` | Integer | **Conditional** | **Required for `8` (SRV)**; `0`–`65535`. |
 | `flags` | Integer | **Conditional** | **Required for `9` (CAA)**; integer `>= 0`. An **integer**, not a string. |
@@ -166,12 +166,14 @@ of PATCH.
 A conditionally-required field is only validated on its own types — sending `priority` on
 a TXT record is ignored, omitting it on an MX record is a **`422`**.
 
+**Reading SVCB/HTTPS and TLSA back.** For `13` / `14` the returned `value` is the full presentation form (`1 . alpn="h3,h2"`), and `priority` is also returned separately. For `15` the returned `value` is `usage selector matching-type certificate-data` with the certificate data lowercased and whitespace collapsed. A TLSA `value` that does not match that shape, has `usage` outside `0`–`3`, `selector` outside `0`–`1`, `matching-type` outside `0`–`2`, or non-hexadecimal data (or data that is not 64 hex characters for matching type `1`, 128 for `2`) → `422`.
+
 Create returns **`200`** with the `dns_record` body (renders `show`, not `201`).
 
 #### PATCH .../records/:id — update
 Same `{"dns_record": {...}}` wrapper. Permits `ttl, value, priority, weight, port, flags,
 record_tag, comment` (not `name` or `record_type`). Returns **`202`** with no body; the
 conditional-requirement rules above still apply, so blanking `value` on any type but `7`
-is a **`422`**.
+is a **`422`**. `value` follows the SVCB/HTTPS and TLSA rules above.
 
 #### DELETE .../records/:id — delete. Returns **`202`** with no body.

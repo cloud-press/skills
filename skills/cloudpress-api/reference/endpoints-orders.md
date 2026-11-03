@@ -6,7 +6,7 @@
 
 ### Orders
 
-**Base route:** `/api/orders` — **requires `X-Auth-Account`**. Index/show scope `billing:read`; **create/update/destroy are OAuth-blocked** (session/API-key only). Ordering now flows through the cart/billing system and charges the account's **default saved payment method off-session** — there is no Stripe checkout redirect.
+**Base route:** `/api/orders` — **requires `X-Auth-Account`**. Index/show scope `billing:read`; **create/update/destroy are OAuth-blocked** (session/API-key only). Ordering flows through the cart/billing system with no Stripe checkout redirect. Each order is paid in one of three **payment lanes** — charged up front to the paying account's saved card, billed later on an invoice (**post-pay**), or invoiced for payment by **bank transfer**. CloudPress decides the lane **per order**; the request cannot choose it and a client should not try to predict it. Read the response's `payment` block (and `billing`, when present) to learn which lane the order took — see [Payment lanes and refusal codes](#payment-lanes-and-refusal-codes).
 
 #### GET /api/orders — list account orders
 ```json
@@ -23,7 +23,8 @@
     "ssh_data": { "ipaddr": "192.0.2.10", "username": "user", "password": "...", "port": "22" } },
   "subscription": { "id": "<guid>", "status": "active", "bucket_type": "...", "bucket_year": 2026, "bucket_month": 6, "stripe_id": "..." },
   "domain": { "name": "example.com", "action": "register", "registration": null, "provisioning_status": "processing" },
-  "payment": { "status": "succeeded", "method_type": "card", "hosted_invoice_url": "...", "amount_charged_cents": 1000, "credit_applied_cents": 0 },
+  "payment": { "mode": "upfront", "status": "succeeded", "method_type": "card", "hosted_invoice_url": null,
+    "amount_charged_cents": 1000, "credit_applied_cents": 0, "first_term_credit_cents": 0 },
   "account": { "id": "<guid>", "name": "Acme", "...": "full account object" },
   "user": { "id": "<guid>", "email": "jane@example.com", "...": "full user object" }
 }
@@ -47,20 +48,48 @@
   `email`, `account_brand_id`, `locale`, `created_at`, `updated_at`. See
   [`endpoints-accounts.md`](endpoints-accounts.md). (The orders **index** above really
   does use the short `{id, name}` account shape — the two differ.)
-- `amount_charged_cents` and `credit_applied_cents` are read from the order's invoice
-  record and are **`null`** — not `0` — until that record exists, i.e. throughout the
-  async window, and permanently for an order that never produced one.
+- `amount_charged_cents`, `credit_applied_cents` and `first_term_credit_cents` are read
+  from the order's invoice record and are **`null`** — not `0` — until that record
+  exists, i.e. throughout the async window, and permanently for an order that never
+  produced one. `amount_charged_cents` is what the payment method paid;
+  `credit_applied_cents` is customer balance the invoice consumed (never negative);
+  `first_term_credit_cents` is a first-term resize credit the invoice carries as a
+  negative line, tax included, reported as a positive integer (`0` when there is none).
+  On a settled invoice `amount_charged_cents + credit_applied_cents == max(invoice total, 0)`;
+  the total is already net of the first-term credit.
+- `payment.hosted_invoice_url` is **`null`** while a payment of that invoice is already
+  processing (e.g. a direct debit settling) — don't offer a second payment.
 
-**`payment.status` on this endpoint is its own five-value enum**, wider than the cart
-envelope's three (below):
+**`payment` block keys by lane** (`GET /api/orders/:id`):
+
+| Key | Present |
+|---|---|
+| `mode` | always: `"postpay"` for a post-pay order, `"upfront"` for every other order |
+| `status`, `method_type`, `hosted_invoice_url`, `amount_charged_cents`, `credit_applied_cents`, `first_term_credit_cents` | always (values may be `null`) |
+| `invoice_date` | **post-pay only** (absent otherwise): the date of the invoice that will bill the order (`YYYY-MM-DD`), then that invoice's own date once it exists |
+| `method`, `invoice_id`, `invoice_number`, `amount_due_cents`, `currency`, `due_date`, `instructions` | **bank-transfer orders only** (absent otherwise) — see [bank-transfer fields](#payment-lanes-and-refusal-codes) |
+
+**`payment.status` on this endpoint** is derived per order:
 
 | `payment.status` | When |
 |---|---|
-| `pending` | the order has not reached a payment state yet |
-| `processing` | the payment is in flight (e.g. SEPA / other bank debit) |
-| `succeeded` | the order completed |
+| `pending` | the order has not reached a payment state yet; for post-pay, the invoice is open and no payment has been attempted |
+| `processing` | a payment is in flight (e.g. a direct debit settling) |
+| `succeeded` | the order completed / the invoice is paid |
 | `awaiting_authentication` | parked on a 3DS/SCA challenge — send the user to `hosted_invoice_url` |
-| `failed` | order `failed` or `cancelled`, or parked awaiting a *new* payment method after a decline |
+| `awaiting_bank_transfer` | bank-transfer order whose invoice is open with an amount still owed — pay it using `instructions` |
+| `on_next_invoice` | post-pay order not invoiced yet — `invoice_date` says when it will be |
+| `failed` | order `failed` or `cancelled` (nothing is owed for it — no instructions, no link); parked awaiting a *new* payment method after a decline; a post-pay invoice whose payment failed or that was voided; or an invoice owed after a direct debit was returned |
+
+- **Post-pay orders:** `credit_applied_cents` is always `null`; once the invoice is paid,
+  `amount_charged_cents` is this order's lines only (tax included, net of discounts). A
+  `failed` post-pay invoice carries `hosted_invoice_url` to pay it through, unless the
+  invoice was voided.
+- **Returned direct debit:** for an order that is not `failed`/`cancelled`, when a direct
+  debit on its invoice was returned, `payment.status` follows that invoice: `failed`
+  with `hosted_invoice_url` set to its payment page while it is owed, `processing` and no
+  link while a new payment of it is under way, then the usual rules once it is paid
+  (`succeeded`) or voided (no link).
 
 #### POST /api/orders — create a site
 ```json
@@ -99,23 +128,34 @@ envelope's three (below):
 > canonical statement for the cart envelope wherever it appears — mailspace create and
 > resize return the same envelope.)
 
-Poll `cart.poll_url` (or each order's `poll_url`) until orders materialize. Payment is
-charged off-session.
+Poll `cart.poll_url` (or each order's `poll_url`) until orders materialize. A card
+charge is made off-session; nothing is charged at checkout on the post-pay and
+bank-transfer lanes.
 
-**The envelope's `payment.status` carries only three values**, and `failed` is not one
-of them:
+**Envelope `payment` keys.** `status`, `method_type` and `hosted_invoice_url` are always
+present. A post-pay cart adds `mode: "postpay"` and `invoice_date` — both **absent**
+otherwise (the envelope never says `"upfront"`; only order show does). A bank-transfer
+cart adds the [bank-transfer fields](#payment-lanes-and-refusal-codes). The 202 from a
+post-pay checkout also carries a top-level **`billing`** object; `GET /api/carts/:token`
+never does.
+
+**The envelope's `payment.status` is its own enum** — a cart-level fold, not the
+per-order value of `GET /api/orders/:id`:
 
 | `payment.status` | Meaning |
 |---|---|
-| `processing` | the charge is in flight — the ordinary async case |
+| `processing` | the charge is in flight — the ordinary async case; also the fallback while nothing below applies |
 | `awaiting_authentication` | parked for admin recovery: a 3DS/SCA challenge **or** a recoverable decline. `payment.hosted_invoice_url` is populated; send the user there. **Purchases only** — see below. |
-| `succeeded` | the cart finalized synchronously |
+| `succeeded` | the cart has checked out (payment finalized, or every order finished with at least one completed), or its bank-transfer invoice is paid |
+| `awaiting_bank_transfer` | bank-transfer cart whose invoice is open with an amount still owed |
+| `on_next_invoice`, `pending` | post-pay cart: not invoiced yet / invoiced, no payment attempted |
+| `failed` | post-pay: an order failed or its invoice's payment failed; bank-transfer: every order of the cart failed or was cancelled (`instructions` and the link are `null`); or a direct debit was returned and the invoice is owed (`hosted_invoice_url` is its payment page) |
 
-A client that polls `cart.poll_url` waiting for `payment.status: "failed"` waits
-forever — `failed` appears only on `GET /api/orders/:id`, whose enum is the wider
-five-value one above. On a non-Stripe (externally billed) plan the envelope stays at
-`processing` even after provisioning completes; the terminal signal there is
-`orders[].status`.
+`hosted_invoice_url` is **`null`** while a payment of that invoice is already processing.
+A cart whose orders all failed or were cancelled on the up-front card lane has no
+terminal envelope value — it stays `processing`. Treat `orders[].status` (or
+`GET /api/orders/:id`) as the authoritative per-order outcome on every lane, including
+non-Stripe (externally billed) plans.
 
 > **`awaiting_authentication` never appears on a resize.** The signal is stamped only on
 > the fresh-charge path a *purchase* takes; a resize is billed as a proration against the
@@ -144,13 +184,86 @@ five-value one above. On a non-Stripe (externally billed) plan the envelope stay
 | `no_default_payment_method` | the billing account is not chargeable off-session (needs a Stripe customer, a saved default payment method, and a complete billing contact). The body also carries a `remediation` string. |
 | `item_add_failed` | validation passed but the cart refused the item |
 
-After pre-flight passes, a payment that cannot be initiated returns **`422`**
-`{...,"code":"cart_pay_failed"}`.
+A workspace billed by bank transfer does not need a saved payment method; it takes a
+different pre-flight whose refusals are in the lane table below. After pre-flight
+passes, a payment that cannot be initiated returns **`422`**
+`{...,"code":"cart_pay_failed"}` (nothing was written; retryable).
 
 **Order states** — the full set is `pending`, `awaiting_payment`, `processing`,
 `completed`, `failed`, `cancelled`. Typical flow: `pending` → `processing` →
 `completed` / `failed`; `awaiting_payment` is the parked state for a 3DS challenge or a
 decline.
+
+#### Payment lanes and refusal codes
+
+Applies to the paid endpoints that answer with the cart envelope (see the router's Carts
+pattern) on Stripe-billed plans; an externally billed plan has no lanes. CloudPress picks the lane for **each order** from the paying account's
+billing state at the moment of the request — it is not fixed per workspace, not
+selectable in the request, and not something to predict client-side. Branch on what
+the response says:
+
+| Lane | How the response shows it | What to do next |
+|---|---|---|
+| Up front (card) | no `payment.mode` in the envelope (`"upfront"` on order show), no `method`, no `billing` | the usual card flow above (`processing` → `succeeded`, or `awaiting_authentication`) |
+| Post-pay | `payment.mode: "postpay"`, `payment.invoice_date`, and on the `202` a top-level `billing` object | nothing to pay now; the order is billed on the invoice dated `invoice_date`. Follow it on `GET /api/orders/:id` (`on_next_invoice`, then the invoice's `pending` / `processing` / `failed` / `succeeded`) |
+| Bank transfer | `payment.method: "bank_transfer"` plus the transfer fields; `payment.status` `awaiting_bank_transfer` | the order provisions without a charge; pay the invoice by transfer using `instructions`. `succeeded` once it is paid |
+
+**`billing` (202 after a post-pay checkout only):**
+
+```json
+"billing": { "mode": "postpay", "invoice_date": "2026-11-04",
+  "entries": [ { "id": 812, "workspace_id": "<guid>", "order_id": "<uuid>", "kind": "order_line",
+    "description": "...", "amount_cents": 1500, "discount_cents": 0, "tax_estimate_cents": 315,
+    "currency": "eur", "period_start": "...", "period_end": "...", "state": "pending" } ] }
+```
+
+`entries` are the cart's charges (reversals left out); amounts are **tax-exclusive**
+cents and `tax_estimate_cents` is an estimate — the invoice fixes the tax.
+`workspace_id` is the workspace's API `id`; `order_id`, `period_start` and `period_end`
+may be `null`.
+
+**Bank-transfer fields** (inside `payment`, on the envelope and on order show):
+
+| Field | Notes |
+|---|---|
+| `method` | `"bank_transfer"` |
+| `invoice_id` | the invoice's GUID |
+| `invoice_number` | also the transfer reference |
+| `amount_due_cents` | what is still owed |
+| `currency` | lowercase ISO code |
+| `due_date` | `YYYY-MM-DD` |
+| `instructions` | `{ type, reference, … }` — `type` `eu_bank_transfer` adds `account_holder_name`, `iban`, `bic`, `country`; `us_bank_transfer` adds `bank_name`, `routing_number`, `account_number`. **`null`** once the invoice is paid or void, and for a failed or cancelled order (or a cart whose orders all failed or were cancelled) |
+
+All seven keys are emitted for a bank-transfer order, but the invoice-derived ones are
+**`null`** until the invoice has been recorded — the status then falls back to the
+card-lane rules.
+
+**Refusals.** A refused order returns `{"errors":[...],"code":"..."}`, most with a
+`remediation` string. Unless a row says otherwise, the order was not placed and the
+request can be repeated once the cause is fixed.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| **`400`** | `billing_details_incomplete` | bank-transfer order: the paying account's billing contact lacks address, city or country |
+| **`403`** | `billing_permission_required` | bank-transfer order: the user cannot manage billing on the paying account |
+| **`409`** | `postpay_busy`, `bank_transfer_busy`, `sepa_checkout_busy` | another order of the same payer is being placed right now — retry in a few seconds |
+| **`409`** | `bank_transfer_in_progress` | an earlier order of the payer never completed; repeating does not help — contact support |
+| **`422`** | `outstanding_balance_exceeded`, `in_flight_limit_exceeded` | the order would take what the payer owes over a limit — pay open invoices; support can raise the limit |
+| **`422`** | `payer_in_dunning` | the paying account has an overdue invoice — pay it, then order again |
+| **`422`** | `instant_payment_method_required` | the order must be paid up front by card or iDEAL and the saved default cannot be charged that way (e.g. a direct-debit mandate) — make a card the default |
+| **`422`** | `no_payment_method` | the order must be paid up front and the paying account has no saved payment method |
+| **`422`** | `recent_dispute` | a returned payment or chargeback in the last 90 days |
+| **`422`** | `sepa_not_trusted` | the order cannot be paid by direct debit yet — make a card the default |
+| **`422`** | `bank_transfer_refused` | the order cannot be invoiced for bank transfer |
+| **`422`** | `postpay_route_changed` | the lane changed while the order was being placed — retry |
+| **`422`** | `bank_transfer_failed` | stopped **after** the invoice was written — **do not repeat** (it would place a second order); contact support |
+| **`422`** | `postpay_failed`, `postpay_retry` | stopped part way; the order may be completed automatically (a `remediation` saying not to repeat confirms it) — check `GET /api/orders` before any retry |
+
+The limit refusals may add `outstanding_cents`, `limit_cents`, `order_cents` and
+`currency`; which appear depends on the refusal path and on whether the user can manage
+billing on the paying account, so treat each as optional. Other `422` codes this step
+can return include `trial_upgrade_first`, `trial_site_only`, `first_term_credit_blocked`
+and `cart_inactive` — read `errors` for those.
 
 #### POST /api/orders/domain — register or transfer a domain
 Places a **paid** domain order (register or transfer a TLD registration) through the same cart/billing flow as site orders. Distinct from `POST /api/orders` (which creates sites). **OAuth-blocked** — requires a **user-scoped** credential (a system account-bearer key → `401 user_required`). Requires `X-Auth-Account` and the `domain-registration` feature flag (off → `503 feature_disabled`); trial accounts → `403 trial_account`.
@@ -161,6 +274,8 @@ Places a **paid** domain order (register or transfer a TLD registration) through
     "name": "example.com",
     "action": "register",
     "authcode": "<epp-code>",
+    "nameserver_mode": "custom",
+    "nameservers": ["ns1.example.net", "ns2.example.net"],
     "contact": { "first_name": "Jane", "last_name": "Doe", "country": "US", "email": "jane@example.com", "phone": "+1.2125551234", "organization": "...", "street_address": "...", "post_code": "...", "city": "...", "state": "...", "extra_properties": {} },
     "contact_source": { "registration_id": 4217 },
     "role_contacts": { "admin": { "source": "same_as_owner" }, "billing": { "source": "existing", "source_registration_id": 4217 }, "tech": { "source": "new", "first_name": "...", "...": "..." } }
@@ -174,7 +289,9 @@ Places a **paid** domain order (register or transfer a TLD registration) through
 | `domain.name` | String | Yes | FQDN; normalized & validated. |
 | `domain.action` | String | No | `register` (default) or `transfer`. |
 | `domain.authcode` | String | Cond. | Required for `transfer` when the TLD demands it. |
-| `domain.contact` | Object | Cond. | Inline registrant — required unless `contact_source` is given. ISO-2 `country`, E.164 `phone`. |
+| `domain.nameserver_mode` | String | No | `default` (CloudPress nameservers; also when absent), `keep` (**transfer only**: keep the domain's current nameservers) or `custom`. `keep` and `custom` create no DNS zone — the domain's DNS is hosted elsewhere. A `custom` list identical to the account's own nameservers is treated as `default`. |
+| `domain.nameservers` | Array of String | Cond. | Required with `custom`, refused with any other mode: 2–4 distinct hostnames, none inside the domain being ordered (that would need glue records). |
+| `domain.contact` | Object | Cond. | Inline registrant — required unless `contact_source` is given. `street_address`, `post_code`, `city`, `country` (ISO-2), `email`, `phone` are required, plus **at least one** of `first_name` / `last_name` (put a single-word name in `last_name`). `phone` in `+CC.NUMBER` form; a national number is converted using `country`. |
 | `domain.contact_source` | Object | Cond. | `{ "registration_id": <integer> }` — reuse an owned registration's contacts instead of `contact`. **Integer, not the GUID — read the warning below.** |
 | `domain.role_contacts` | Object | No | `admin`/`billing`/`tech`; each `{ source: "same_as_owner"\|"existing"\|"new", source_registration_id?, ...contact fields }`. `source_registration_id` is the same integer identifier as `contact_source.registration_id`. |
 | `callback` | Object | No | Same webhook shape as site orders. |
@@ -192,7 +309,7 @@ Places a **paid** domain order (register or transfer a TLD registration) through
 > The API exposes no lookup that returns the integer key, so this parameter is usable
 > only when you already hold it out of band.
 
-**Errors:** `400` `invalid_action` / `invalid_domain` / `unsupported_tld` / `pricing_unavailable` / `authcode_required` / `incomplete_contact` / `invalid_contact` / `invalid_contact_source` / `no_default_payment_method` / `account_cannot_order` (`"Account unable to create orders."`); `422` `domain_unavailable` (register only) / `domain_availability_unknown` (register only) / `domain_add_failed` / `domain_contact_invalid` / `domain_contact_needs_augmentation` / `cart_pay_failed`; `503` `feature_disabled`; `403` `trial_account`; `401` `user_required`.
+**Errors:** `400` `invalid_action` / `invalid_domain` / `unsupported_tld` / `pricing_unavailable` / `invalid_nameservers` (unknown `nameserver_mode`, `keep` on a register, a bad `custom` list, or `nameservers` without mode `custom`) / `authcode_required` / `incomplete_contact` / `invalid_contact` / `invalid_contact_source` / `no_default_payment_method` / `account_cannot_order` (`"Account unable to create orders."`); `422` `domain_unavailable` (register only) / `domain_availability_unknown` (register only) / `domain_add_failed` / `domain_contact_invalid` / `domain_contact_needs_augmentation` / `cart_pay_failed`; `503` `feature_disabled`; `403` `trial_account`; `401` `user_required`; plus the [payment-lane refusals](#payment-lanes-and-refusal-codes).
 
 The two contact rejections carry extra keys alongside `errors` and `code`:
 
@@ -202,7 +319,8 @@ The two contact rejections carry extra keys alongside `errors` and `code`:
 | `domain_contact_needs_augmentation` | `422` | `needs_augmentation` — the additional fields this TLD requires; resubmit with them filled in |
 
 Both are raised after the inline contact is validated, and any contacts created during
-the attempt are torn down, so a retry starts clean.
+the attempt are torn down, so a retry starts clean. (An order that stopped part way —
+`bank_transfer_failed`, or a post-pay order left in progress — keeps its contacts.)
 
 > **`domain_unavailable` vs `domain_availability_unknown`** — both are `422` on a
 > register, and the difference is a claim about the name versus no claim at all.
@@ -214,11 +332,15 @@ the attempt are torn down, so a retry starts clean.
 #### PATCH /api/orders/:id — no-op stub, returns `400`.
 #### DELETE /api/orders/:id — cancel order. Returns **`202`**.
 
+Empty body. An order in `pending`, `awaiting_payment` or `processing` whose direct debit
+has not settled yet is refused with **`422`** `{"errors":[...],"code":"payment_processing"}`
+— it cannot be canceled until the debit settles.
+
 ---
 
 ### Carts
 
-**Route:** `GET /api/carts/:token` — **requires `X-Auth-Account`**; scope `billing:read`. Poll cart state during the async window after `POST /api/orders` or a site plan change. Response mirrors the order-create envelope (`status`, `cart`, `payment`, `orders`) — including the three-value `payment.status` and the absolute `poll_url`s described there. Scoped to your own account; unknown token → `404`.
+**Route:** `GET /api/carts/:token` — **requires `X-Auth-Account`**; scope `billing:read`. Poll cart state during the async window after `POST /api/orders` or a site plan change. Response mirrors the order-create envelope (`status`, `cart`, `payment`, `orders`) — including the envelope's own `payment.status` enum, the lane-specific `payment` keys and the absolute `poll_url`s described there — but never the top-level `billing` object, which only the `202` of a post-pay checkout carries. Scoped to your own account; unknown token → `404`.
 
 ---
 
@@ -226,8 +348,8 @@ the attempt are torn down, so a retry starts clean.
 
 **Base route:** `/api/mailspace` — mail hosting for a domain. Scopes
 `mailspace:read` (list/show) / `mailspace:write` (create/resize/delete). Create and
-resize flow through the same cart + off-session charge as orders and return the same
-`202` envelope; delete is synchronous.
+resize flow through the same cart and [payment lanes](#payment-lanes-and-refusal-codes)
+as orders and return the same `202` envelope; delete is synchronous.
 
 Requires the mail platform to be configured — otherwise every write returns **`503`**
 `{"errors":["The mail server is not configured."],"code":"stalwart_unavailable"}`.
@@ -239,7 +361,11 @@ mailspaces the token's user can reach across their workspaces. **Create, resize 
 delete** require **edit access** on the account being billed — for a create that is the
 account you sent in `X-Auth-Account`, otherwise it is the mailspace's own account. Fail
 it and you get **`403`** `{"errors":["Not Authorized"]}` — note this one carries no
-`code`. List and show are not role-gated beyond that scoping.
+`code`. **Create and resize** additionally require **billing permission** on the account
+being billed (its own billing role, or billing rights on the account that pays for it);
+edit access alone is not enough, and the refusal is **`403`**
+`{"errors":["Not Authorized"],"code":"not_authorized"}` — the same message, but *with*
+a `code`. List and show are not role-gated beyond that scoping.
 An unknown id is an empty **`404`**.
 
 **Holds.** Resize and delete are refused while the mailspace is on a staff or dunning
@@ -284,13 +410,14 @@ Mail is sold **annual-only**, one flat price per tier.
 The list fields plus:
 
 ```json
-{ "mailspace": { "...": "...", "synced_at": null, "webmail_url": "https://webmail.example.com",
+{ "mailspace": { "...": "...", "synced_at": null, "webmail_url": "https://webmail.example.com", "webmail_ready": false,
   "verification": { "txt_prefix": "_mailspace-verify", "txt_host": "_mailspace-verify.example.com", "txt_value": "<token>" },
   "subscription": { "id": "<guid>", "status": "active", "created_at": "...", "updated_at": "...",
     "price": { "amount_cents": 3000, "term": "annual" } },
   "account": { "id": "<guid>", "name": "Acme" } } }
 ```
 
+- `webmail_ready` (Boolean, always present) says whether `webmail_url` actually serves yet — the hostname needs live DNS and a certificate first, and until then it answers with a name mismatch. Link customers to webmail on `webmail_ready`, not on the URL being present.
 - `verification` is present **only** while `needs_domain_verification` is `true` — add
   a TXT record at `txt_host` with the value `txt_value` to prove ownership. `txt_prefix`
   is the label the host is built from. A domain the workspace already owns skips
@@ -331,7 +458,8 @@ differently — see `PATCH` below.)
 **Codes:** `400` `account_required` / `invalid_domain` / `unknown_product` /
 `no_default_payment_method` (body also carries a `remediation` string); `422`
 `domain_not_registered` / `mailspace_exists` / `cart_item_rejected` /
-`cart_pay_failed`; `503` `stalwart_unavailable`.
+`cart_pay_failed`; `403` `not_authorized` (billing permission); `503`
+`stalwart_unavailable`; plus the [payment-lane refusals](#payment-lanes-and-refusal-codes).
 
 `mailspace_exists` also fires for a **soft-deleted** mailspace on that domain: the mail
 domain stays claimed for the whole retention window, so restore the existing one
@@ -355,7 +483,10 @@ declined-charge behavior:
 **Codes:** `400` `unknown_product` / `no_default_payment_method`; `403`
 `mailspace_suspended`; `422` `pending_delete` / `package_unchanged` /
 `not_provisioned` / `resize_unavailable` / `downgrade_blocked` / `cart_item_rejected` /
-`cart_pay_failed`; `503` `stalwart_unavailable`.
+`cart_pay_failed`; `403` `not_authorized` (billing permission); `503`
+`stalwart_unavailable`; plus the [payment-lane refusals](#payment-lanes-and-refusal-codes)
+— a resize can also answer `422` `postpay_change_refused` (the change cannot be priced
+for a later invoice right now).
 
 | Code | Meaning |
 |---|---|
