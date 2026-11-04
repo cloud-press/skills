@@ -8,6 +8,42 @@ which CloudPress platform release its API reference describes; that is recorded
 separately, near the top of `skills/cloudpress-api/SKILL.md`, and is called out
 in each entry below.
 
+## [2026.11.1] - 2026-11-04
+
+Why a domain order failed, four new checkout refusals, and cPanel main domains that no
+longer have to belong to the workspace.
+
+**API reference verified against CloudPress platform release 2026.11.4.**
+
+### Added
+
+- **Why a domain order failed** (`reference/endpoints-orders.md`): orders on index and show
+  carry `failure_reason` — `{ code, message }` for a failed registration or transfer the
+  registrar refused for an explained reason (`invalid_authcode`, `transfer_prohibited`,
+  `invalid_contact`, `already_registered`, `nameserver_not_found`), `null` otherwise.
+  `message` follows `Accept-Language` (English, or Dutch for `nl`).
+- **Blocked checkout refusals**: `422` `postpay_pay_open_invoices` (with `invoices` for
+  billing managers), `postpay_contact_support`, `postpay_payment_in_progress` and
+  `postpay_add_payment_method`, each with `reason` and `remediation`. No order is placed;
+  retry once the cause is cleared. Returned by every paid endpoint that answers with the
+  cart envelope.
+- **cPanel domains**: adding a domain answers `422 main_domain_temporary` while the account
+  still has its temporary main domain; removing a temporary domain answers
+  `422 temporary_domain_not_removable`.
+- **Mail domain DNS**: per-row `notes` add `cpanel_filter` and `outranked`; the old cPanel
+  mail filter MX makes the MX verdict `mismatch` at any preference.
+
+### Changed
+
+- **cPanel orders**: `domain` accepts any existing domain, registered with CloudPress or
+  elsewhere. `domain_not_owned` is no longer returned; an invalid name answers
+  `400 invalid_domain`. Omitting `domain` gives the account a temporary domain.
+
+### Fixed
+
+- `all_detected` on mail domain DNS counts `warning` and `suboptimal` rows as detected, as
+  `detected` does; the reference said every row had to be `ok`.
+
 ## [2026.11.0] - 2026-11-03
 
 Brings the reference up to date with everything the platform shipped from late August

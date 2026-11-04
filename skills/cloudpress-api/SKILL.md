@@ -28,7 +28,7 @@ user-invocable: false
      same pass that bumps package.json, .claude-plugin/plugin.json, and
      CHANGELOG.md in the cloud-press/skills repo. -->
 
-*Verified against CloudPress platform release **2026.11.3**.*
+*Verified against CloudPress platform release **2026.11.4**.*
 
 # When to Use This Skill
 

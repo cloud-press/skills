@@ -222,7 +222,7 @@ billing account's setup — do not assume a particular payment method or lane. R
 |-------|------|----------|-------|
 | `package` | String | Yes | Catalog key (`mini`/`basic`/`pro`/`max`) or server code (`S`/`M`/`L`/`XL`). |
 | `term` | String | No | `monthly` or `annual`; defaults to the workspace's billing term. |
-| `domain` | String | No | A domain the workspace **already owns** and that is actually registered, used as the account's main domain. Omit and the platform generates a placeholder domain. Registering a new domain in the same cart is not supported here — call `POST /api/orders/domain` first. |
+| `domain` | String | No | An existing domain — registered with CloudPress or elsewhere — used as the account's main domain; it does not have to be attached to anything in the workspace. Omit it and the account gets a **temporary domain**: until its main domain is set in the dashboard, adding domains to the account is refused (`422 main_domain_temporary`, see [cPanel Accounts / Domains](#cpanel-accounts--domains)). Registering a new domain in the same cart is not supported here — call `POST /api/orders/domain` first. |
 | `callback` | Object | No | Same contract as `POST /api/orders` (`url`, `authorization`). |
 
 **Response — `202 Accepted`**, the same cart envelope as
@@ -255,13 +255,13 @@ surfaces the same situation as `processing` with a populated
 `payment.hosted_invoice_url`. See [Carts](endpoints-orders.md#carts).
 
 **Codes:** `400` `missing_account` / `unknown_package` / `invalid_term` /
-`product_unavailable` / `no_default_payment_method`; `401` `user_required`; `403`
-`cpanel_not_enabled` / `trial_account` / `not_authorized`; `422` `no_price_for_plan` /
-`domain_not_owned` / `domain_not_registered` / `domain_in_use` / `domain_dns_zone_exists` /
+`invalid_domain` / `product_unavailable` / `no_default_payment_method`; `401`
+`user_required`; `403` `cpanel_not_enabled` / `trial_account` / `not_authorized`; `422`
+`no_price_for_plan` / `domain_not_registered` / `domain_in_use` / `domain_dns_zone_exists` /
 `cart_add_failed` / `cart_pay_failed`; `503` `cpanel_unavailable`. Payment refusals use
 the codes listed under *Payment refusals* below.
 
-`domain_not_owned` means the name is not in this workspace; `domain_not_registered`
+`invalid_domain` means `domain` is not a valid domain name; `domain_not_registered`
 means it is not registered anywhere; `domain_in_use` means it is already live on
 another hosting account; `domain_dns_zone_exists` means the name is not available as the
 main domain of a new account — choose a different domain.
@@ -282,7 +282,8 @@ writing your own copy:
 Because the payment lane is decided per order, both `POST` and `PATCH` can be refused
 before anything is charged or invoiced. The body is `{"errors":[...],"code":"..."}`,
 often with a `remediation` string — surface it. The codes below come from the
-shared checkout; other fields (for example
+shared checkout (full meanings, and the `reason` / `invoices` keys of the four `postpay_*`
+blocked refusals, in [Payment lanes and refusal codes](endpoints-orders.md#payment-lanes-and-refusal-codes)); other fields (for example
 `outstanding_cents`, `limit_cents`, `currency`) may accompany them.
 
 | Code | Status | Meaning |
@@ -300,6 +301,10 @@ shared checkout; other fields (for example
 | `postpay_route_changed` | `422` | Retry the request. |
 | `payer_in_dunning` | `422` | Pay the workspace's open invoices, then retry. |
 | `instant_payment_method_required` | `422` | The paying account needs a card as its default payment method. |
+| `postpay_pay_open_invoices` | `422` | Pay the paying account's open invoices first; billing managers also get an `invoices` list. |
+| `postpay_contact_support` | `422` | Only support can clear this. |
+| `postpay_payment_in_progress` | `422` | An earlier payment is still settling, or the payment method could not be checked — retry in a few minutes. |
+| `postpay_add_payment_method` | `422` | The paying account has no saved payment method (resize). |
 | `cart_pay_failed` | `422` | The submission failed; nothing was written. |
 
 #### PATCH /api/cpanel_accounts/:username — resize. Returns **`202`**.
@@ -313,7 +318,7 @@ current term.
 ```
 
 `package` (required) is the only parameter — there is no `term`, `domain` or
-`callback` here, so this endpoint never returns `invalid_term`, `domain_not_owned`,
+`callback` here, so this endpoint never returns `invalid_term`, `invalid_domain`,
 `domain_in_use` or `domain_dns_zone_exists`. Response is the same cart envelope as
 `POST`; see *Payment refusals* above for the refusals both can return. A mail-only
 account cannot be resized.
@@ -551,7 +556,11 @@ connect method and the hosting server, so do not rely on it never or always occu
 `invalid_label` / `rootdomain_blank` / `invalid_parent_domain` / `domain_not_eligible` /
 `addon_domain_limit_reached` / `alias_domain_limit_reached` / `domain_create_failed` /
 `domain_already_on_account` / `domain_on_other_own_account` / `invalid_connect_method` /
-`conflicts_found`; `503` `cpanel_unavailable`.
+`conflicts_found` / `main_domain_temporary`; `503` `cpanel_unavailable`.
+
+`main_domain_temporary` means the account still has the temporary main domain it was
+created with (an order placed without `domain`). No domain of any type can be added
+until its main domain is set in the dashboard; there is no API for that step.
 
 `domain_not_eligible` is deliberately generic — distinguishing the reasons would let a
 client probe how any domain is known on the platform. `domain_already_on_account` means
@@ -616,8 +625,10 @@ itself created for the domain; the DNS zone and records you created are left in 
 
 **Codes:** `400` `missing_account`; `401` `user_required`; `403` `cpanel_not_enabled` /
 `trial_account` / `not_authorized` / `pending_deletion`; `404` `account_not_found` /
-`domain_not_found`; `422` `invalid_domain_type` / `domain_remove_failed`; `503`
-`cpanel_unavailable`.
+`domain_not_found`; `422` `invalid_domain_type` / `temporary_domain_not_removable` /
+`domain_remove_failed`; `503` `cpanel_unavailable`. `temporary_domain_not_removable`:
+the named domain is a temporary domain, which cannot be removed whatever type the
+domain list reports for it.
 
 ---
 

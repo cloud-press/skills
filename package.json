@@ -1,6 +1,6 @@
 {
   "name": "@cloud-press/skills",
-  "version": "2026.11.0",
+  "version": "2026.11.1",
   "description": "CloudPress API reference skill for Claude Code, Cursor, Codex, opencode, and other AGENTS.md-based coding agents.",
   "keywords": [
     "cloudpress",

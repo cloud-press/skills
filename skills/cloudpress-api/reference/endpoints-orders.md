@@ -10,14 +10,14 @@
 
 #### GET /api/orders — list account orders
 ```json
-{ "orders": [ { "id": "<uuid>", "status": "completed", "created_at": "...", "updated_at": "...", "location": "pdx", "account": { "id": "<guid>", "name": "Acme" } } ] }
+{ "orders": [ { "id": "<uuid>", "status": "completed", "created_at": "...", "updated_at": "...", "location": "pdx", "failure_reason": null, "account": { "id": "<guid>", "name": "Acme" } } ] }
 ```
-`location` is the order's location `short_name`, or **`null`** for orders with no location (e.g. domain-registration orders) — both index and show now render `location: null` rather than erroring.
+`location` is the order's location `short_name`, or **`null`** for orders with no location (e.g. domain-registration orders) — both index and show now render `location: null` rather than erroring. `failure_reason` is always emitted, on index and show alike — see [Why a domain order failed](#why-a-domain-order-failed).
 
 #### GET /api/orders/:id — view order
 ```json
 {
-  "order": { "id": "<uuid>", "status": "completed", "created_at": "...", "updated_at": "...", "location": "pdx" },
+  "order": { "id": "<uuid>", "status": "completed", "created_at": "...", "updated_at": "...", "location": "pdx", "failure_reason": null },
   "tasks": [ { "id": 123, "status": "OK" } ],
   "site": { "id": "<guid>", "name": "my-site", "domain": "my-site.example.com", "variant": "vanilla", "location": "pdx",
     "ssh_data": { "ipaddr": "192.0.2.10", "username": "user", "password": "...", "port": "22" } },
@@ -40,7 +40,8 @@
   **`null`** and `provisioning_status` carries the order's own status. Once the
   registration exists, `registration` is the full domain-registration object (the same
   shape `GET /api/domain_registrations/:id` returns) and `provisioning_status` is not
-  emitted at all.
+  emitted at all. When the order ends `failed`, `order.failure_reason` may say why —
+  see [Why a domain order failed](#why-a-domain-order-failed).
 - `account` and `user` are the **full** objects here, not the short `{id, name}` /
   `{id, email}` pairs. `account` carries `id`, `name`, `reseller`, `is_trial`,
   `trial_start`, `trial_end`, `nameservers`, `created_at`, `updated_at`,
@@ -90,6 +91,32 @@
   with `hosted_invoice_url` set to its payment page while it is owed, `processing` and no
   link while a new payment of it is under way, then the usual rules once it is paid
   (`succeeded`) or voided (no link).
+
+#### Why a domain order failed
+
+`order.failure_reason` (show) and `orders[].failure_reason` (index) is `{ "code", "message" }`
+when the order's `status` is `failed` **and** the registrar refused the registration or
+transfer for a reason CloudPress explains to customers. In every other case — any order that
+has not failed, a non-domain order, a failed order whose reason is not one of the codes below
+— it is an explicit **`null`**. Read `status` to tell whether an order failed; a `null`
+`failure_reason` says nothing either way. The raw registrar text is never exposed.
+
+```json
+"failure_reason": { "code": "invalid_authcode",
+  "message": "The authorization code (authcode) is incorrect. Request a new code from your current provider, then place a new transfer order." }
+```
+
+| `code` | Meaning |
+|---|---|
+| `invalid_authcode` | the transfer's authorization code is wrong — get a new one from the current provider and place a new transfer order |
+| `transfer_prohibited` | the domain has a transfer lock — have the current provider remove it, then place a new transfer order |
+| `invalid_contact` | the registry rejected the domain contact details — correct them and place a new order |
+| `already_registered` | **registrations only**: the domain is already registered (a transfer refused the same way gets `null`) |
+| `nameserver_not_found` | one of the nameservers does not exist — check them and place a new order |
+
+Handle unknown `code` values. **`message` is localized**: it follows the request's
+`Accept-Language` (English by default, Dutch for `nl`). Show it as given; key logic on
+`code`.
 
 #### POST /api/orders — create a site
 ```json
@@ -253,11 +280,23 @@ request can be repeated once the cause is fixed.
 | **`422`** | `instant_payment_method_required` | the order must be paid up front by card or iDEAL and the saved default cannot be charged that way (e.g. a direct-debit mandate) — make a card the default |
 | **`422`** | `no_payment_method` | the order must be paid up front and the paying account has no saved payment method |
 | **`422`** | `recent_dispute` | a returned payment or chargeback in the last 90 days |
+| **`422`** | `postpay_pay_open_invoices` | the order cannot be placed until the paying account's open invoices are paid. For a user who can manage billing on the paying account the body adds `invoices` — `[{ id, number, amount_cents, currency, due_date, pay_url }]`, oldest first, `amount_cents` being what is still owed on each; for anyone else `invoices` is **absent** and `remediation` asks for such a user |
+| **`422`** | `postpay_contact_support` | the order cannot be placed right now and only support can clear it |
+| **`422`** | `postpay_payment_in_progress` | an earlier payment of the paying account is still settling, or its payment method could not be checked — retry in a few minutes |
+| **`422`** | `postpay_add_payment_method` | a resize or other change to an existing service, and the paying account has no saved payment method — add a default one, then retry |
 | **`422`** | `sepa_not_trusted` | the order cannot be paid by direct debit yet — make a card the default |
 | **`422`** | `bank_transfer_refused` | the order cannot be invoiced for bank transfer |
 | **`422`** | `postpay_route_changed` | the lane changed while the order was being placed — retry |
 | **`422`** | `bank_transfer_failed` | stopped **after** the invoice was written — **do not repeat** (it would place a second order); contact support |
 | **`422`** | `postpay_failed`, `postpay_retry` | stopped part way; the order may be completed automatically (a `remediation` saying not to repeat confirms it) — check `GET /api/orders` before any retry |
+
+The four `postpay_pay_open_invoices` / `postpay_contact_support` /
+`postpay_payment_in_progress` / `postpay_add_payment_method` refusals place no order and
+charge nothing, and always carry `remediation`. They also carry
+`reason`, the underlying cause: one of `payment_in_progress`, `recent_dispute`,
+`payer_in_dunning`, `no_payment_method`, `postpay_over_limit`, `postpay_pay_up_front`,
+`first_payment_settling` or `not_trusted_bank_only` (handle unknown values). The older
+codes in this table are still returned on other paths, so a client needs both.
 
 The limit refusals may add `outstanding_cents`, `limit_cents`, `order_cents` and
 `currency`; which appear depends on the refusal path and on whether the user can manage
