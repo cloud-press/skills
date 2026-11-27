@@ -8,6 +8,45 @@ which CloudPress platform release its API reference describes; that is recorded
 separately, near the top of `skills/cloudpress-api/SKILL.md`, and is called out
 in each entry below.
 
+## [2026.11.2] - 2026-11-27
+
+Shield known-bot controls, a quote endpoint for orders, billing-permission refusals, and
+MCP backup and known-bot tools.
+
+**API reference verified against CloudPress platform release 2026.11.20.**
+
+### Added
+
+- **Shield known bots** (`reference/endpoints-shield.md`): read and set per-category and
+  per-bot actions for known crawlers, and reset them to their defaults.
+- **Price an order without placing it** (`reference/endpoints-orders.md`):
+  `POST /api/orders/quote`, plus the combined-order body (`domains`, contact fields,
+  `mailspace`, `promo_code`) and its new error codes.
+- **Domain contact requirements** (`reference/endpoints-domains.md`):
+  `GET /api/domains/contact_requirements`, extra-property handling on contacts and
+  registrations, and new `renew_now` outcomes and codes.
+- **Manual-pay workspaces**: `manual_pay` payment mode, and the `manual_pay` and
+  `billing_details_incomplete` checkout refusals.
+- **Billing visibility**: price and fee fields are omitted, and billing-restricted reads
+  and writes answer `403` `not_authorized` / `billing_permission_required`, for callers
+  without billing rights.
+- **Workspaces**: `inherit_billing` on create, and new service-move refusal codes.
+- **Mailspace**: `catch_all_address` on domains, `catch_all_target` and
+  `catch_all_unavailable` refusals, and `password_too_weak` on mailbox writes.
+- **MCP server** (`reference/mcp-server.md`): six new tools (`list_site_backups`,
+  `create_site_backup`, `get_known_bots`, `update_known_bot`, `update_known_bot_category`,
+  `reset_known_bots`); the catalog now lists 73.
+
+### Changed
+
+- **cPanel**: account usernames may contain dots; added `domain_registered_elsewhere`;
+  billing checks cover the paying workspace.
+
+### Removed
+
+- **Billing webhooks** (`reference/webhooks.md`) are no longer documented. Per-order
+  completion callbacks are unchanged.
+
 ## [2026.11.1] - 2026-11-04
 
 Why a domain order failed, four new checkout refusals, and cPanel main domains that no

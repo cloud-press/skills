@@ -84,6 +84,8 @@ Test for key presence, not `=== null`. `account_roles` is emitted outside that o
 | `move.status` | `charging`, `requires_action`, `awaiting_payment`, `applying` (open) or `payment_failed`, `refunded`, `refund_failed` (ended, shown for 30 days). |
 | `move.cancelable` | `true` when **you** may cancel it now with `DELETE /api/accounts/:account_id/move`. |
 
+`account_roles` leaves out members whose access is inherited from a workspace you cannot view (a reseller's staff, for example); the same members are left out of the roles and users lists, and requesting one of them by id answers `404`.
+
 A deleted workspace cannot be viewed: a user without staff access gets `404` with no body. A caller who can see it but may not view it gets `401` `{"errors":["Not authorized."],"code":"forbidden"}`.
 
 #### POST /api/accounts
@@ -91,16 +93,17 @@ Create an account. Two modes:
 - **Top-level** — no `X-Auth-Account`; requires admin user.
 - **Sub-account** — `X-Auth-Account` = parent GUID; requires admin role on parent AND parent must be a reseller. The new sub-account is placed on the reseller's brand (the same brand a user created through `POST /api/users` gets).
 
-**`201`** with the account object. **`401`** `{"errors":["Not authorized."],"code":"forbidden"}` when the caller is not an admin of the reseller named in `X-Auth-Account`, or (with no `X-Auth-Account`) is not an admin user. **`422`** `{"errors":["..."],"code":"account_invalid"}` when the account fails validation.
+**`201`** with the account object. **`401`** `{"errors":["Not authorized."],"code":"forbidden"}` when the caller is not an admin of the reseller named in `X-Auth-Account`, or (with no `X-Auth-Account`) is not an admin user. **`422`** `{"errors":["..."],"code":"account_invalid"}` when the account fails validation. **`422`** `inherit_billing_invalid` when `inherit_billing` is not a boolean; **`422`** `inherit_billing_requires_parent` when it is `true` for a top-level workspace (an admin caller with neither `X-Auth-Account` nor `parent_account_guid`).
 
 | Param | Type | Required | Notes |
 |-------|------|----------|-------|
-| `account.name` | String | Yes | The only param accepted from non-admin callers. |
+| `account.name` | String | Yes | |
+| `account.inherit_billing` | Boolean | No | Default `false`: the new workspace pays for itself. `true`: it is billed to the workspace above it, on that workspace's plan. `"true"`/`"false"` and `"1"`/`"0"` are accepted; `null` counts as `false`. Fixed once the workspace exists. |
 
-(Admin callers may additionally set `is_trial`, `trial_start`, `trial_end`, `reseller`, `reseller_bill_trial`, `billing_plan_id`, `parent_account_guid`. `term` is **not** an accepted create/update param.)
+(`name` and `inherit_billing` are the only params accepted from non-admin callers. Admin callers may additionally set `is_trial`, `trial_start`, `trial_end`, `reseller`, `reseller_bill_trial`, `billing_plan_id`, `parent_account_guid`. `term` is **not** an accepted create/update param.)
 
 #### PATCH /api/accounts/:id
-Update the account's name, **or move it under a different parent workspace**. Requires edit permission. Returns **`202`** with the account object; **`401`** `forbidden` without edit permission; **`422`** `{"errors":["..."],"code":"account_invalid"}` on a validation failure. Admin callers may additionally set `is_trial`, `trial_start`, `trial_end`, `reseller`, `reseller_bill_trial` and `billing_plan_id`; `parent_account_guid` is **not** accepted from them as a plain attribute here, it is the move parameter described next.
+Update the account's name, **or move it under a different parent workspace**. Requires edit permission. Returns **`202`** with the account object; **`401`** `forbidden` without edit permission; **`422`** `{"errors":["..."],"code":"account_invalid"}` on a validation failure. `account.inherit_billing` cannot be changed on an existing workspace: a value equal to the current one is ignored, a different one is refused **`422`** `inherit_billing_creation_only` before any move runs, and nothing changes (contact support to change who pays). Admin callers may additionally set `is_trial`, `trial_start`, `trial_end`, `reseller`, `reseller_bill_trial` and `billing_plan_id`; `parent_account_guid` is **not** accepted from them as a plain attribute here, it is the move parameter described next.
 
 **Moving a workspace.** Send `account.parent_account_guid` with the new parent's guid; an empty string detaches the workspace to top level. Omitting it, or naming the current parent, is not a move. A move is evaluated **before** any other attribute in the request, and a refused move applies nothing. The caller must be an admin of the workspace's **current** parent (of the workspace itself when it has none) **and** of the **new** parent.
 
@@ -140,14 +143,16 @@ Every `*_before` / `*_after` key is **absent** (not `null`) when it does not app
 | `404` | — | No such workspace, or not one of yours. Empty body. |
 | `422` | `unknown_parent` | `parent_account_guid` names no workspace you can reach. |
 | `422` | `invalid_parent` | It cannot go there: itself, one of its own sub-workspaces, a deleted workspace, or where it already is. |
-| `422` | `brand_locked` | The move would change or remove the workspace's brand, which only an administrator of the workspace that owns that brand may do. Nothing changed. |
+| `422` | `payer_locked` | The move would change who pays for the workspace; callers without the admin flag may not do that (contact support). Nothing changed. |
+| `422` | `plan_locked` | The move would change the workspace's billing plan; callers without the admin flag may not do that (contact support). Nothing changed. |
+| `422` | `manual_pay` | The workspace that would pay is on manual pay, so there is no payment method to charge; move it in the dashboard. |
 | `422` | `requires_confirmation` / `preview_stale` | Review the `preview` and repeat with `confirm_preview_digest`. |
-| `422` | `payer_invoice_open` / `uninvoiced_ledger_entries` | The move changes who pays, and either payer has an unpaid invoice or usage not yet invoiced. Pay or wait, then retry. Any payer change answers this on the **first** request (same body as `requires_confirmation`); a move whose billing moves answers it on the confirm. |
+| `422` | `payer_invoice_open` / `uninvoiced_ledger_entries` | The move changes who pays, and the old or new payer (or a workspace inheriting billing through it) has an unpaid invoice (`payer_invoice_open`), or the moving workspaces have usage not yet invoiced (`uninvoiced_ledger_entries`). Pay or wait, then retry. Any payer change answers this on the **first** request (same body as `requires_confirmation`); a move whose billing moves answers it on the confirm. |
 | `422` | `drift` | The total moved more than 50 cents from `confirm_total_cents`. |
 | `422` | `move_in_progress` | This workspace is already being moved. |
 | `422` | `move_must_be_submitted_alone` | Admin callers: the request carried other attributes. |
-| `422` | `payer_in_dunning` | The workspace paying now is overdue. |
-| `422` | `billing_migration_unsupported`, `payer_not_billable`, `subscription_suspended`, `billing_in_progress`, `domain_renewal_due`, `billing_needs_reconciliation` | The billing cannot move right now; the message says why. |
+| `422` | `payer_in_dunning` | An invoice of the workspace paying now (or of a workspace inheriting billing through it) is overdue. |
+| `422` | `billing_migration_unsupported`, `payer_not_billable`, `subscription_suspended`, `billing_in_progress`, `domain_renewal_due`, `billing_needs_reconciliation`, `mail_unbilled_source`, `unbilled_start_too_close` | The billing cannot move right now; the message says why. `unbilled_start_too_close`: billing for a never-billed service starts at midnight UTC on the 1st, less than 2 hours away; retry after midnight UTC. |
 | `422` | `payment_failed` / `payment_requires_action` | The payment failed (nothing changed), or the bank wants it confirmed (finish in the portal). |
 | `422` | `account_invalid` | The workspace failed validation. |
 | `503` | `billing_unavailable` | The billing system could not be reached. |
@@ -193,7 +198,7 @@ Check `move.cancelable` on the account first. Error bodies are `{ "errors": ["..
 
 `:user_id` is the **user's guid**: a role row is addressed by the user who holds it, not by the role row's own id. An unknown user, or a user with no role on this account, returns `404`.
 
-- `GET /api/accounts/:account_id/roles` — list roles. Returns `{ "account_roles": [ <account role>, ... ] }`.
+- `GET /api/accounts/:account_id/roles` — list roles. Returns `{ "account_roles": [ <account role>, ... ] }`. Members whose access is inherited from a workspace you cannot view are left out of the list and answer `404` by id.
 - `GET /api/accounts/:account_id/roles/:user_id` — view one user's role. Returns `{ "account_role": <account role> }`:
   ```json
   {
@@ -249,7 +254,7 @@ Failures are **`422`** `{ "errors": ["..."], "code": "..." }` with `code` `inval
 
 ### Subscriptions
 
-**Base route:** `/api/subscriptions` — **requires `X-Auth-Account`**; scope `billing:read`.
+**Base route:** `/api/subscriptions` — **requires `X-Auth-Account`**; scope `billing:read`, plus billing-view rights on the workspace (otherwise **`403`** `{"errors":["Not Authorized"],"code":"not_authorized"}`).
 ```json
 {
   "subscription": { "id": "<guid>", "status": "active", "created_at": "...", "updated_at": "...",
@@ -308,9 +313,9 @@ curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_I
 
 - **One `currencies` entry per currency** with uninvoiced rows; `[]` when there are none. `subtotal_cents`, `tax_estimate_cents` and `total_cents` cover **only** the `lines` and `credits` sections (tax on `tax_behavior: "inclusive"` rows is not added again). The tax figure is an estimate.
 - **`sections`** always has all five keys, each an array of rows (empty when none): `lines` — charges that will be on the next invoice; `credits` — credits (negative amounts) that will be on it; `waiting` — rows not yet eligible for it; `under_review` — rows flagged for review and not yet resolved; `invoicing_now` — rows already being invoiced. Rows are ordered by workspace name, then creation time. Each row's `account` is the workspace the row belongs to, `currency` repeats the entry's currency, and `net_cents` is `amount_cents - discount_cents`. `kind` is one of `order_line`, `seat_change`, `seat_credit`, `early_cancellation`, `reversal`; `state` is `pending` or `batching`; `tax_behavior` is `exclusive`, `inclusive` or `null`; `quantity` is `1`. `order_id` is an integer or `null`.
-- **`estimated_invoice_on`** is an ISO date, or `null` when no date can be estimated yet. `estimate_reason` says why: `now` (an invoice run is already open), `after_setup` (nothing is eligible yet), `bank_transfer`, `payment_method_missing` (a card payer with no default payment method) or `next_run`.
+- **`estimated_invoice_on`** is an ISO date, or `null` when no date can be estimated yet. `estimate_reason` says why: `now` (an invoice run is already open), `after_setup` (nothing is eligible yet), `bank_transfer`, `manual_pay` (the workspace pays each invoice itself), `payment_method_missing` (a card payer with no default payment method) or `next_run`.
 - **`headroom`** is the room left to order on invoice, `{ "currency", "available_cents" }` (never negative), and is `null` when the view is limited to one workspace (below) and whenever ordering on invoice is not available.
-- **`payment`** is `{ "mode", "default_payment_method_present", "payable_days" }`: `mode` is `card` or `bank_transfer`, and `payable_days` is the number of days until an invoice is due for `bank_transfer` and `null` for `card`. It is `null` in the limited view.
+- **`payment`** is `{ "mode", "default_payment_method_present", "payable_days" }`: `mode` is `card`, `bank_transfer` or `manual_pay` (the workspace pays each invoice itself), and `payable_days` is the number of days until an invoice is due for `bank_transfer` and `manual_pay` and `null` for `card`. It is `null` in the limited view.
 - **`warnings`** is an array of strings, currently `payment_method_missing` (a card payer with rows to bill and no default payment method — the invoice run will fail until one is saved); `[]` in the limited view.
 
 **Two views.** A caller with a billing role on the **billing workspace** sees every workspace billed through it, plus `headroom` and `payment`. A caller whose billing role is only on a workspace that is billed through another sees **only that workspace's rows**, and `headroom`, `payment` are `null` and `warnings` is `[]`.
@@ -321,7 +326,7 @@ curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_I
 
 **Base route:** `/api/users` — **requires `X-Auth-Account`** + admin on the account; the account must be a **reseller** (`422 "Must have reseller permissions"` on create/update/delete otherwise). **OAuth-blocked.**
 
-- `GET /api/users` — list; `GET /api/users/:id` — view (fields include `account_brand_id`, `locale`).
+- `GET /api/users` — list; `GET /api/users/:id` — view (fields include `account_brand_id`, `locale`). Users whose access is inherited from a workspace you cannot view are left out of the list and answer `404` by id.
 - `POST /api/users` — create a sub-user. Rejected with `422` when the **calling user** is a CloudPress staff administrator — the guard is on who is calling, not on which account is targeted.
   ```json
   { "user": { "fname": "Jane", "lname": "Doe", "email": "jane@example.com",

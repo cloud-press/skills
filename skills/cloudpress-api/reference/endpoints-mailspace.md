@@ -125,10 +125,11 @@ curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_I
 {
   "primary_domain": "example.com",
   "domains": [
-    { "name": "example.com", "description": null, "state": "primary",
-      "verified": true, "dns_state": "managed", "dns_setup": null,
+    { "name": "example.com", "description": null, "catch_all_address": null,
+      "state": "primary", "verified": true, "dns_state": "managed", "dns_setup": null,
       "conflicts": [], "released": [] },
     { "name": "second.example", "description": "Trading name",
+      "catch_all_address": "info@example.com",
       "state": "served", "verified": true, "dns_state": "setup_needed",
       "dns_setup": null, "conflicts": [], "released": [] }
   ],
@@ -160,6 +161,7 @@ curl -H "Authorization: Bearer $CLOUDPRESS_TOKEN" -H "X-Auth-Account: $ACCOUNT_I
 |-------|------|-------|
 | `name` | String | |
 | `description` | String / null | Free text from the mail server. Explicit **`null`** when unset. |
+| `catch_all_address` | String / null | The domain's catch-all ("default address"): mail to an address that does not exist on the domain is delivered here. Lowercased; explicit **`null`** when none is set. Served shape only — the pending shape has no such key. |
 | `state` | String | `primary` for the mailspace's own domain, `served` for a verified secondary. Those are the only two values this shape emits. |
 | `verified` | Boolean | Always `true` here — a domain only reaches this shape by being live on the mail server. |
 | `dns_state` | String | `managed`, `setup_needed`, `manual`, `mx_conflict`, `mx_missing` or `mx_backup`. See below. |
@@ -220,6 +222,7 @@ holding whichever shape applies:
 
 ```json
 { "domain": { "name": "second.example", "description": "Trading name",
+              "catch_all_address": null,
               "state": "served", "verified": true, "dns_state": "manual" } }
 ```
 
@@ -274,28 +277,40 @@ written into that zone in the background; a domain on external DNS is flagged
 `setup_needed` immediately so `GET .../domains/dns` shows the checklist from the first
 request.
 
-#### PATCH /api/mailspace/:mailspace_id/domains/:name — update the description
+#### PATCH /api/mailspace/:mailspace_id/domains/:name — update the description and catch-all
 
 | Param | Type | Required | Notes |
 |-------|------|----------|-------|
 | `description` | String | No | **Three-way, and the three cases are distinct on the wire.** Omit the key → the description is left exactly as it is, and nothing about the field is sent to the mail server. Send `""` → the description is **cleared**, and reads back as `null` rather than `""` (the mail server rejects an empty string for the field, so a null is sent). Send a value → set to that value. |
+| `catch_all_address` | String / null | **Acted on whenever the key is present; omit the key to leave the catch-all alone.** An address sets it; `null` or `""` clears it. The address (trimmed, lowercased) must be the **primary** address of one of this mailspace's own mailboxes, groups or mailing lists, on any of its domains — an alias, an external address, a mailbox pending deletion or a suspended mailbox is refused with **422** `catch_all_target_invalid`. Re-sending the address the domain already holds is a no-op and is never refused, even if it is a legacy alias or external address. |
 
 Only a **served** domain can be patched. Returns **`200`** with the served-domain shape.
-The name cannot be changed here; there is no rename.
+The name cannot be changed here; there is no rename. A body with only `catch_all_address`
+changes only the catch-all.
+
+**The catch-all is written first, then the description.** If the catch-all write succeeded
+and the description write then fails, the answer is **422** `domain_update_failed` **but the
+catch-all has changed** — re-read the domain before retrying.
 
 **The `200` body is not always read back from the mail server**, and it is still
 trustworthy when it is not. The post-write read can fail even though the write succeeded,
 so the response falls back to what is known to be true: the description you just sent, or
-the pre-write description when you omitted the key. Every other field in the served shape
+the pre-write description when you omitted the key, and the catch-all you just sent (or the
+pre-write one when you omitted the key). Every other field in the served shape
 is derived rather than read back — `state` from the name, `verified` from having reached
 this shape at all, `dns_state` from the zone lookup — so nothing here degrades to a
 placeholder.
 
 Endpoint-specific codes: **404** `unknown_domain`; **409** `domain_pending_verification`
-(the domain is parked — there is nothing on the mail server to patch); **422**
-`domain_update_failed`, which also covers a domain that has since left this mailspace
-(`"… is no longer on this Mailspace account — refresh the page."`). The two-meaning **503**
-described under show applies here too.
+(the domain is parked, or verified but still being created — there is nothing on the mail
+server to patch); **422** `domain_update_failed`, which also covers a domain that has
+since left this mailspace (`"… is no longer on this Mailspace account — refresh the page."`);
+**422** `catch_all_target_invalid` (nothing changed); **422** `catch_all_update_failed`
+(the mail server refused the catch-all; nothing changed); **503** `catch_all_unavailable`
+(the current catch-all could not be read; nothing changed, retry); **503**
+`catch_all_indeterminate` (the catch-all write got no answer and may or may not have
+landed — re-read the domain before retrying). The two-meaning **503** described under show
+applies here too.
 
 #### DELETE /api/mailspace/:mailspace_id/domains/:name — remove a secondary domain
 
@@ -692,7 +707,13 @@ soft-delete with a retention window.
 moment."` The mailspace stays pending so the customer never loses both the mailspace and
 the money. Retry.
 
-Endpoint-specific codes: **409** `already_provisioned`; **422** `cancel_failed`.
+Endpoint-specific codes: **403** `not_authorized` (see below); **409** `already_provisioned`; **422** `cancel_failed`.
+
+**Needs the billing role on the mailspace's own workspace** (or the workspace that pays
+for it) — an admin role, or `billing` **and** `can_edit` together — because the cancel
+credits the purchase back. Edit permission alone (gate 3) is not enough, platform-staff
+`is_admin` on the user grants nothing, and a credential with no user is refused:
+**403** `{"errors":["Not Authorized"],"code":"not_authorized"}`.
 
 The API applies no step-up ("sudo") re-authentication to this call — a bearer token
 re-authenticates on every request. Every cancel is written to the audit log with the
@@ -738,10 +759,17 @@ gone:
 | `purged` | Boolean | Always `true` in a `200` — a purge that removed nothing is a `409`, never a `200` with `false`. |
 | `domain` | String | The primary domain of the mailspace that was destroyed, captured before the teardown. |
 
+**Needs the billing role on the mailspace's own workspace** (or the workspace that pays
+for it) — an admin role, or `billing` **and** `can_edit` together — on top of gate 3.
+Platform-staff `is_admin` on the user grants nothing, and a credential with no user is
+refused: **403** `{"errors":["Not Authorized"],"code":"not_authorized"}`. An unknown id is
+still **404**.
+
 Endpoint-specific codes:
 
 | Status | `code` | Cause |
 |---|---|---|
+| **403** | `not_authorized` | The billing-role requirement above. |
 | **409** | `not_pending_deletion` | `{"errors":["This Mailspace account is not scheduled for deletion. Delete it first, then purge."],"code":"not_pending_deletion"}`. Two causes, same answer: the mailspace is live, or a restore committed underneath the purge. In both cases **nothing was purged and the mailspace is still there** — it is safe to treat this as a no-op. |
 | **422** | `purge_failed` | The teardown could not complete. The mailspace still exists. |
 

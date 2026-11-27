@@ -116,18 +116,18 @@ Keys are retained ~24h (daily cleanup). Each write tool's behavior is advertised
 
 **`idempotentHint:false` is the default, not a declaration.** A tool is reported as
 non-idempotent unless it *opts in* to idempotency, so the absence of the hint carries
-no meaning — what tools actually declare is `idempotent: true`. **Eight** of the 27
+no meaning — what tools actually declare is `idempotent: true`. **Nine** of the 31
 write tools end up non-idempotent, either by declaring `false` outright or by never
 declaring anything:
 
 | Non-idempotent write tool | How |
 |---|---|
 | `create_edge_rule`, `create_waf_custom_rule`, `create_rate_limit`, `create_access_list`, `activate_shield` | declare `idempotent: false` |
-| `create_dns_zone`, `create_dns_record`, `restart_site` | declare nothing — they inherit the `false` default |
+| `create_dns_zone`, `create_dns_record`, `restart_site`, `create_site_backup` | declare nothing — they inherit the `false` default |
 
-Two of these are easy to miss: **`create_dns_record` and `restart_site` are also
+Two of these are easy to miss: **`create_dns_record`, `restart_site` and `create_site_backup` are also
 non-idempotent**, and `restart_site` is not a create at all. Avoid blind retries on
-any of the eight; to change an existing record use the corresponding `update_*` tool
+any of the nine; to change an existing record use the corresponding `update_*` tool
 (by id/Guid). Note that the idempotency machinery above still dedupes a replay of the
 *same* `request_id` on these tools — the hint describes what happens when you retry
 with a **new** one.
@@ -139,14 +139,14 @@ A successful `tools/call` returns both a text block and structured data — the 
 { "content": [ { "type": "text", "text": "<JSON string>" } ], "structuredContent": { … }, "isError": false }
 ```
 
-**Do not assume a tool's payload matches its REST counterpart.** Only **21 of the 67**
-tools render the shared `/api` templates; the other 46 build their own Hash, and those
+**Do not assume a tool's payload matches its REST counterpart.** Only **21 of the 73**
+tools render the shared `/api` templates; the other 52 build their own Hash, and those
 diverge from REST in shape. Four patterns cover the whole surface:
 
 | Pattern | Tools | Shape |
 |---|---|---|
 | **REST templates** | 21 read/create tools, mostly the sites / DNS / domains / orders / subscriptions / upcoming-charges reads (`list_sites`, `get_site`, `list_dns_zones`, `get_order`, `get_upcoming_charges`, …) | byte-identical to the REST response |
-| **Write acknowledgement** | most mutation tools — the deletes, `rename_site`, `restart_site`, `purge_cdn_cache`, `toggle_edge_rule`, `deactivate_shield`, `update_dns_record`, `update_rate_limit`, `update_waf_custom_rule`, `update_curated_access_list`, `create_access_list` | `{"status": "accepted", "<identity>": "…"}` — see below |
+| **Write acknowledgement** | most mutation tools — the deletes, `rename_site`, `restart_site`, `purge_cdn_cache`, `toggle_edge_rule`, `deactivate_shield`, `update_dns_record`, `update_rate_limit`, `update_waf_custom_rule`, `update_curated_access_list`, `create_access_list`, `create_site_backup` | `{"status": "accepted", "<identity>": "…"}` — see below |
 | **Named-key wrapper** | `list_site_tasks`, `list_edge_rules`, `list_waf_custom_rules`, `list_waf_managed_rules`, `list_rate_limits`, `list_access_lists`, `list_curated_access_lists`, `search_domains` | a single-key object wrapping the array, **where the REST endpoint returns a bare array** |
 | **Upstream passthrough** | the live observability reads (`get_cdn_metrics`, `get_cdn_status`, `get_cdn_caching`, `get_cache_status`, `get_cdn_logs`(`_summary`), `get_origin_logs`, `get_resource_metrics`, `get_dns_metrics`, `get_shield_status`, `get_waf_config`, `get_shield_events`, `get_shield_metrics`) | the upstream vendor/service payload, forwarded largely as-is |
 
@@ -169,7 +169,7 @@ present rather than assuming. Two further exceptions: `update_cdn_caching` retur
 
 ### Tool catalog
 
-**67 tools**, all account-scoped (operate on the authorized account). Reads are broad; writes cover DNS CRUD, site rename/restart, CDN caching + purge, edge rules, and the full Shield surface (activate/deactivate, WAF settings & managed/custom rules, rate limits, access lists, bot detection). `*` = required argument. Mutations (✎) require `request_id`. Registrar writes, order/site/cart writes, backups, SSO, and the account/user/API-key surface remain REST-only (see the end of this section).
+**73 tools**, all account-scoped (operate on the authorized account). Reads are broad; writes cover DNS CRUD, site rename/restart, site backups (list and create), CDN caching + purge, edge rules, and the full Shield surface (activate/deactivate, WAF settings & managed/custom rules, rate limits, access lists, bot detection, known bots). `*` = required argument. Mutations (✎) require `request_id`. Registrar writes, order/site/cart writes, backup restores and exports, SSO, and the account/user/API-key surface remain REST-only (see the end of this section).
 
 **Sites** (`sites:read` / `sites:write`)
 | Tool | Scope | Args | Notes |
@@ -179,6 +179,8 @@ present rather than assuming. Two further exceptions: `update_cdn_caching` retur
 | `rename_site` ✎ | `sites:write` | `id*`, `name*`, `request_id*` | name-only (no plan change); returns `{status:"accepted"}` |
 | `restart_site` ✎ | `sites:write` | `id*`, `request_id*` | async container restart. Refused (`isError: true`) while the site's server is offline. While the server is under maintenance the restart is still accepted and held until it ends: the acknowledgement then also carries `"deferred": true`, a `message` and a `node_status` object alongside `status` and `site_id` |
 | `list_site_tasks` | `sites:read` | `id*`, `page`, `per_page` | a site's task/activity history, newest first. **Full history, paginated** (50/page, max 100) — unlike `GET /api/sites/:id/tasks`, which returns at most the 100 most recent in one bare array, so counts and totals differ between the two. **The shape differs too**: this tool returns `{"tasks": [ … ]}`, an object wrapping the array, where the REST endpoint returns the bare array — so the tasks are one level deeper than a REST-shaped parser expects. Same `labels` redaction and `performed_by` masking as REST |
+| `list_site_backups` | `sites:read` | `id*` | the site's backups read live, grouped by volume: `{"volumes": {"<volume label>": {"id", "size", "usage", "archives": [{"id", "name", "created"}]}}}`. A volume's `id` is the `volume_id` that `create_site_backup` takes. Differs from `GET /api/sites/:id/backups`: the volumes are wrapped under `volumes`, a volume with no archives still carries `id`/`size`/`usage` with `archives: []` (REST returns `{}` for it), and a failed read is an `isError: true` result (`Could not read the site's backups. Try again later.`) rather than an empty list |
+| `create_site_backup` ✎ | `sites:write` | `id*`, `volume_id*` (integer), `name*` (1–100 chars), `request_id*` | async backup of one volume; returns `{"status":"accepted","site_id","volume_id","name"}` — follow progress with `list_site_tasks`. **Non-idempotent** (a new `request_id` takes another backup). Needs edit rights on the site (`Not authorized` otherwise); an unknown volume is `Volume not found`, and the same node-offline/maintenance refusal as the REST route comes back as an `isError: true` result |
 
 **DNS** (`dns:read` / `dns:write`)
 | Tool | Scope | Args |
@@ -199,12 +201,12 @@ present rather than assuming. Two further exceptions: `update_cdn_caching` retur
 |---|---|---|
 | `list_domains` | `page`, `per_page` | site hostnames |
 | `get_domain` | `id*` | |
-| `list_domain_registrations` | `q` | registrar registrations |
-| `get_domain_registration` | `id*` | |
+| `list_domain_registrations` | `q` | registrar registrations. Without billing-view rights on the workspace the `fees` key is omitted from each registration |
+| `get_domain_registration` | `id*` | same `fees` omission without billing-view rights |
 | `list_domain_contacts` | `q` | |
 | `get_domain_contact` | `id*` | **integer** ID, not a GUID |
 | `check_domain_availability` | `domain*` | availability + pricing |
-| `search_domains` | `base_name*` | multi-TLD search. Each result carries `status`: `available`, `taken` or `unknown` (the registry could not be asked) — treat `unknown` as neither available nor taken |
+| `search_domains` | `base_name*` | multi-TLD search. Each result carries `status`: `available`, `taken` or `unknown` (the registry could not be asked) — treat `unknown` as neither available nor taken. `transfer_price_cents` is `null` when the TLD cannot be transferred in, and `0` when the transfer is free |
 | `suggest_domains` | `domain*` | registrar suggestions |
 
 All registrar **writes** (register/transfer, contact CRUD, hosts) are intentionally **not** exposed — use the REST API for those.
@@ -257,9 +259,13 @@ All registrar **writes** (register/transfer, contact CRUD, hosts) are intentiona
 | `create_access_list` ✎ | `sites:write` | `id*`, `request_id*`, `name*`, `type*`, `content*`, + `description`, `checksum`, `action` (`allow`/`block`) | **non-idempotent**; also sets the list action (warn-and-continue). **Partial success is reported, not raised**: the list is created and the response still says `"status": "accepted"`, but carries `"action_set": false` plus a `configure_warning` string when the action could not be applied. Check `action_set` whenever you pass `action` — otherwise a list silently exists with the wrong action |
 | `update_access_list` ✎ | `sites:write` | `id*`, `list_id*`, `request_id*`, + `name`, `content`, `checksum`, `action` | content full-replace |
 | `delete_access_list` ✎ | `sites:write` + destroy role | `id*`, `list_id*`, `request_id*` | |
+| `get_known_bots` | `sites:read` | `id*` | known-bot categories and bots, same `{"categories": [...]}` payload as `GET .../shield/known_bots` (see [Shield](endpoints-shield.md#known-bots)); plan-gated, not premium-gated |
+| `update_known_bot` ✎ | `sites:write` | `id*`, `bot_id*`, `action*` (0 follow category, 1 block, 2 allow, 3 ignore), `request_id*` | idempotent, not premium-gated. Returns `{"category": {...}}` (the bot's category, re-read), or the upstream object / `{"status":"accepted"}` if the re-read is unavailable. `bot_id` and `action` must be JSON integers (`invalid_input: … must be an integer` otherwise) |
+| `update_known_bot_category` ✎ | `sites:write` | `id*`, `category*`, `action*` (0 none, 1 block, 2 allow), `request_id*` | `destructiveHint: true`, idempotent, not premium-gated. Bunny **irreversibly clears every bot setting in the category that equals the new action**; only `reset_known_bots` restores defaults. Same result shape as `update_known_bot`; integer-only args |
+| `reset_known_bots` ✎ | `sites:write` | `id*`, `request_id*`, and **exactly one** of `category` or `bot_id` | `destructiveHint: true`, idempotent, not premium-gated. Restores Bunny's defaults for a whole category (several sequential upstream calls; a mid-way failure is `isError: true` with `Reset N of M bots: …`) or one bot. Giving both or neither → `invalid_input: give exactly one of category or bot_id` |
 | `update_curated_access_list` ✎ | `sites:write` | `id*`, `configuration_id*`, `request_id*`, + `is_enabled`, `action` (int) | curated list enable/action (no REST equivalent; sellable plans only) |
 
-**Orders / Subscriptions / Upcoming charges** (`billing:read`, read-only)
+**Orders / Subscriptions / Upcoming charges** (`billing:read`, read-only). `list_orders`, `get_order`, `list_subscriptions` and `get_subscription` additionally require billing-view rights on the token's workspace: a user without them gets an `isError: true` result `Not authorized to view this workspace's billing`, whatever scopes the token holds.
 | Tool | Args |
 |---|---|
 | `get_upcoming_charges` | — (what will be added to the workspace's next invoice; same payload as `GET /api/billing/upcoming_charges`. A business error `Not authorized to view this workspace's upcoming charges` is returned to a user without the right billing access) |
@@ -268,7 +274,7 @@ All registrar **writes** (register/transfer, contact CRUD, hosts) are intentiona
 | `list_subscriptions` | `page`, `per_page` |
 | `get_subscription` | `id*` |
 
-**Not exposed as tools** (use the REST API, with a session/API-key credential where OAuth-blocked): site create/delete/resize, backups & restores (incl. exports), SSO, users/roles/accounts/API-keys, carts & order/domain-order writes, registrar/contact/host writes, site-domain & certificate writes, the global `/api/tasks` endpoints (only the per-site task history is a tool — see `list_site_tasks`), the whole cPanel-hosting and Mailspace surface, and all billing **writes** (there is no `billing:write` scope).
+**Not exposed as tools** (use the REST API, with a session/API-key credential where OAuth-blocked): site create/delete/resize, backup restores and exports (listing and creating a backup are tools), SSO, users/roles/accounts/API-keys, carts & order/domain-order writes, registrar/contact/host writes, site-domain & certificate writes, the global `/api/tasks` endpoints (only the per-site task history is a tool — see `list_site_tasks`), the whole cPanel-hosting and Mailspace surface, and all billing **writes** (there is no `billing:write` scope).
 
 Also REST-only, and easy to assume otherwise because a neighbouring read *is* a tool:
 

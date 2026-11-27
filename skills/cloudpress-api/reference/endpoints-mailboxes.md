@@ -240,7 +240,7 @@ workspace — the same answer, so this cannot probe what exists elsewhere).
 |-------|------|----------|-------|
 | `username` | String | Yes | Local part. Blank → **400** `username_blank`. |
 | `domain` | String | No | Defaults to the mailspace's primary domain. |
-| `password` | String | Yes | Blank → **400** `password_blank`. No confirmation field. |
+| `password` | String | Yes | Blank → **400** `password_blank`. A password below the mail server's minimum strength → **422** `password_too_weak` (see below). No confirmation field. |
 | `display_name` | String | No | Defaults to `""`. |
 | `quota_mb` | Integer | No | Defaults to `0` = no per-mailbox cap. May not exceed the package's whole storage pool. |
 | `aliases` | `Array<String>` | No | Blank entries are dropped. |
@@ -253,7 +253,22 @@ Response is the `mailbox` object of `#show`'s **summary** fields plus `created_a
 `updated_at`; it does **not** carry `allowed_ips`, `groups`, `lists`, `two_factor` or
 `app_passwords`. `GET` the mailbox for those.
 
-**Codes:** **400** `username_blank` / `password_blank`; **422** `create_failed`.
+**Codes:** **400** `username_blank` / `password_blank`; **422** `password_too_weak`;
+**422** `create_failed`.
+
+**`password_too_weak`** (also returned by `PATCH` with a `password`, and by the
+purged-mailbox restore) carries the standard `errors` and `code` plus zxcvbn's English
+feedback:
+
+```json
+{ "errors": ["The password is too weak. Choose a longer password, for example a few uncommon words."],
+  "code": "password_too_weak",
+  "warning": "This is a top-10 common password",
+  "suggestions": ["Add another word or two. Uncommon words are better."] }
+```
+
+`warning` is a String (`""` when there is none) and `suggestions` an `Array<String>`; both
+are English regardless of locale. The `errors` sentence is fixed.
 
 `create_failed` covers an enumerated set, distinguishable only by the `errors` text:
 the package's mailbox limit is already reached; `quota_mb` exceeds the package's whole
@@ -316,8 +331,18 @@ bare 403, IMAP drops the connection), so a typo presents as an unexplained outag
 Response is the same shape as `POST`. Note it does **not** echo `allowed_ips` — `GET`
 the mailbox to read back what was stored.
 
-**Codes:** **400** `invalid_allowed_ips`; **404** `unknown_mailbox`; **422**
-`update_failed`.
+**Codes:** **400** `invalid_allowed_ips`; **404** `unknown_mailbox`; **409**
+`catch_all_target`; **422** `password_too_weak` (as on create; nothing was changed);
+**422** `update_failed`; **503** `catch_all_unavailable`.
+
+`catch_all_target` is returned when the request drops an alias a domain's catch-all
+points at, or sets `status: "suspended"` on the mailbox a catch-all points at (a
+suspended mailbox cannot be a catch-all target). The body is the standard `errors` +
+`code` plus `domains`, the names of the affected domains; nothing was changed. Repoint or
+clear the catch-all with
+[`PATCH .../domains/:name`](endpoints-mailspace.md#patch-apimailspacemailspaceiddomainsname--update-the-description-and-catch-all)
+first. `catch_all_unavailable` means the aliases would change, or the mailbox is being
+suspended, but the catch-alls could not be checked; nothing was changed, retry.
 
 `update_failed` covers: an unrecognized `status`; `quota_mb` above the package pool; a
 foreign group or list address; a group/list check that could not be performed; the
@@ -339,7 +364,10 @@ extend the window indefinitely.
                "days_until_deletion": 7 } }
 ```
 
-**Codes:** **404** `unknown_mailbox`; **422** `delete_failed`.
+**Codes:** **404** `unknown_mailbox`; **409** `catch_all_target` (the mailbox is a
+domain's catch-all target; the body also carries `domains`; repoint or clear that
+catch-all first); **422** `delete_failed`; **503** `catch_all_unavailable` (the
+catch-alls could not be checked; nothing was changed, retry).
 
 #### POST /api/mailspace/:mailspace_id/mailboxes/:id/restore — undo a scheduled deletion
 
@@ -371,8 +399,11 @@ Every call writes an audit-log line naming the mailbox and the acting credential
 { "status": "deleted", "email": "old@example.com" }
 ```
 
-**Codes:** **404** `unknown_mailbox`; **409** `not_pending_deletion`; **422**
-`delete_failed`; **503** `delete_unavailable`.
+**Codes:** **404** `unknown_mailbox`; **409** `not_pending_deletion`; **409**
+`catch_all_target` (the mailbox is a domain's catch-all target; the body also carries
+`domains`; nothing was deleted); **422** `delete_failed`; **503** `delete_unavailable`;
+**503** `catch_all_unavailable` (the catch-alls could not be checked, so the erase was not
+attempted; nothing was changed, retry).
 
 The two failures are **not** the same and the difference is the retry decision:
 
@@ -1070,6 +1101,7 @@ snapshot sent with no password answers **409** `not_recoverable`, not **400**.
 |---|---|---|
 | `password_blank` | **400** | No password supplied. |
 | `unknown_purged_mailbox` | **404** | No such snapshot in **this** mailspace. |
+| `password_too_weak` | **422** | The password scores below the mail server's minimum; the body also carries `warning` and `suggestions` as described under [create](#post-apimailspacemailspaceidmailboxes--create-a-mailbox-returns-201). Retry with a stronger password. |
 | `not_recoverable` | **409** | **Terminal — the mail is gone, do not retry.** Two paths reach it: the retention window had already closed, or the pre-flight read of the mail server's pending-erase list **succeeded** and reported the server is no longer holding this account. On the second path the snapshot is consumed on the way out, so a retry answers **404** `unknown_purged_mailbox`. |
 | `restore_failed` | **422** | The mail server **answered** and the restore did not happen. Covers: the address has been taken by a new mailbox since; the package's mailbox limit no longer has room; the server refused; or the attempt failed part-way. |
 | `restore_unavailable` | **503** | The pre-flight read of the mail server's pending-erase list **could not be performed**, so nothing was attempted. The snapshot is untouched. This is the one failure here that can be stated to have changed nothing. |

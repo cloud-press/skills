@@ -75,7 +75,6 @@ The CloudPress REST API, end to end:
 - **Accounts, users, and roles** — hierarchy, sub-accounts, invitations
 - **Domain registration** — registrations, contacts, glue hosts
 - **Async tasks** — the 202-and-poll pattern and task status values
-- **Billing webhooks** — event catalog and payload shapes
 - **The CloudPress MCP server** — setup and its tool catalog
 
 Every endpoint entry gives exact parameter names, required versus optional

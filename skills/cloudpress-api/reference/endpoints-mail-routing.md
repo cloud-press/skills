@@ -195,8 +195,11 @@ curl -X DELETE -H "Authorization: Bearer $CLOUDPRESS_TOKEN" \
 `address` is lowercased; `target_email` is the owning principal's primary address.
 The owning principal and its other aliases are left alone — only this one entry goes.
 
-**Codes:** **`404`** `unknown_alias`, **`422`** `alias_remove_failed`, **`503`**
-`aliases_unavailable`.
+**Codes:** **`404`** `unknown_alias`, **`409`** `catch_all_target` (the alias is a
+domain's catch-all target; the body also carries `domains`, the names of the affected
+domains; nothing was removed), **`422`** `alias_remove_failed`, **`503`**
+`aliases_unavailable`, **`503`** `catch_all_unavailable` (the catch-alls could not be
+checked; nothing was removed, retry).
 
 **`404` `unknown_alias` is authoritative.** The owner is located through a strict
 tenant-scoped read *before* the write is attempted, so it means the mail server was asked
@@ -420,9 +423,12 @@ membership diff as per-address changes. A failure partway through surfaces as **
 `group_update_failed` after the earlier part has already landed — re-read the group
 instead of assuming nothing changed.
 
-**Codes:** **`404`** `unknown_group`, **`422`** `group_update_failed` (service
-rejection, e.g. a submitted member that is not a mailbox here), **`503`**
-`group_members_unavailable`.
+**Codes:** **`404`** `unknown_group`, **`409`** `catch_all_target` (the request drops an
+alias a domain's catch-all points at; the body also carries `domains`; nothing was
+changed), **`422`** `group_update_failed` (service rejection, e.g. a submitted member
+that is not a mailbox here), **`503`** `group_members_unavailable`, **`503`**
+`catch_all_unavailable` (the aliases would change but the catch-alls could not be
+checked; nothing was changed, retry).
 
 #### DELETE /api/mailspace/:mailspace_id/groups/:stalwart_id — delete a group
 
@@ -434,7 +440,11 @@ Scope `mailspace:write`. Returns **`200`**.
 
 The member mailboxes are untouched — only the group principal goes.
 
-**Codes:** **`404`** `unknown_group`, **`422`** `group_delete_failed`.
+**Codes:** **`404`** `unknown_group`, **`409`** `catch_all_target` (the group is a
+domain's catch-all target; the body also carries `domains`; nothing was deleted — repoint
+or clear that catch-all with [`PATCH .../domains/:name`](endpoints-mailspace.md#patch-apimailspacemailspaceiddomainsname--update-the-description-and-catch-all)
+first), **`422`** `group_delete_failed`, **`503`** `catch_all_unavailable` (the
+catch-alls could not be checked; nothing was deleted, retry).
 
 ---
 
@@ -554,7 +564,11 @@ subscribe/unsubscribe calls after the description and alias patch has already la
 A failure partway through answers **`422`** `mailing_list_update_failed` with part of
 the change applied — re-read the list.
 
-**Codes:** **`404`** `unknown_mailing_list`, **`422`** `mailing_list_update_failed`.
+**Codes:** **`404`** `unknown_mailing_list`, **`409`** `catch_all_target` (the request
+drops an alias a domain's catch-all points at; the body also carries `domains`; nothing
+was changed), **`422`** `mailing_list_update_failed`, **`503`** `catch_all_unavailable`
+(the aliases would change but the catch-alls could not be checked; nothing was changed,
+retry).
 
 #### DELETE /api/mailspace/:mailspace_id/mailing_lists/:stalwart_id — delete a list
 
@@ -566,7 +580,10 @@ Scope `mailspace:write`. Returns **`200`**.
 
 The recipients' own mailboxes are untouched — only the list principal goes.
 
-**Codes:** **`404`** `unknown_mailing_list`, **`422`** `mailing_list_delete_failed`.
+**Codes:** **`404`** `unknown_mailing_list`, **`409`** `catch_all_target` (the list is a
+domain's catch-all target; the body also carries `domains`; nothing was deleted),
+**`422`** `mailing_list_delete_failed`, **`503`** `catch_all_unavailable` (the catch-alls
+could not be checked; nothing was deleted, retry).
 
 ---
 

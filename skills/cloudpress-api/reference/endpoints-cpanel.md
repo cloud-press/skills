@@ -13,8 +13,7 @@ checkout flow as sites. All routes below **require `X-Auth-Account`**
 cPanel customers. Every endpoint here returns **`403`**
 `{"errors":["cPanel hosting isn't available for this workspace."],"code":"cpanel_not_enabled"}`
 for a workspace that is not, and **`503`** `{"errors":[...],"code":"cpanel_unavailable"}`
-when the hosting platform cannot be reached (also used when a mirrored read fails,
-and when a requested domain could not be verified against the servers).
+when the hosting platform cannot be reached (also used when an account read fails).
 `cpanel_not_enabled` is not retryable.
 
 **`cpanel_unavailable` is not reliably retryable**, despite the `503`. The identical
@@ -48,7 +47,7 @@ another cannot mutate the other's hosting. Failure is **`403`**
 
 | Operation | Required on the owning account |
 |---|---|
-| Order, resize, change password, add/change/remove a domain | `billing` (manage billing) |
+| Order, resize, change password, add/change/remove a domain | A billing role on the owning workspace, or on the workspace that pays for it |
 | Cancel, purge | Site-lifecycle role (members only — non-member staff excluded) |
 | Create a control-panel session | `can_edit` |
 
@@ -72,7 +71,7 @@ also check it themselves.
 ### cPanel Accounts
 
 **Base route:** `/api/cpanel_accounts` — the `:username` segment is the cPanel
-username, constrained to `[A-Za-z0-9_]+`. Reads scope `cpanel:read`; writes OAuth-blocked.
+username, constrained to letters, digits, underscores and dots (`[A-Za-z0-9_.]+`). Reads scope `cpanel:read`; writes OAuth-blocked.
 
 #### GET /api/cpanel_accounts — list accounts
 
@@ -121,10 +120,10 @@ page returns no rows you have not already seen.
 | `kind` | String | `hosting` or `mail_only`. **Present only on live account rows** — `provisioning` and `unavailable` rows do not carry it. See *Mail-only accounts* below. |
 | `primary_domain` | String / null | The account's main domain. |
 | `package` | Object | `{ code, key, label }` — the **live** package on the hosting server. `code` is the raw server-side code — `S`/`M`/`L`/`XL` for catalog packages, but whatever the server reports otherwise — and `key` the catalog key (`mini`/`basic`/`pro`/`max`). **All three sub-fields are nullable** — see below. |
-| `local_package` | String | **Present only** while the package CloudPress last provisioned disagrees with the live mirror, **in either direction** (see below). Absent otherwise; do not treat its absence as an error, and do not use it as a resize-completion signal (poll the order for that). |
+| `local_package` | String | **Present only** while the package CloudPress last provisioned disagrees with the hosting server's cached account list, **in either direction** (see below). Absent otherwise; do not treat its absence as an error, and do not use it as a resize-completion signal (poll the order for that). |
 | `disk` | Object | `{ used_mb, quota_mb }`. Both are `null` on `provisioning` and `unavailable` rows. |
 | `server` | String / null | Normalized hostname of the server holding the account. |
-| `mailbox_count` | Integer | Falls back to `0` when the mirror cannot be read. |
+| `mailbox_count` | Integer / null | `null` on live rows while the count is not available yet (list and view alike); `0` on `provisioning` and `unavailable` rows. |
 | `addon_domain_count` | Integer | |
 | `state` | String | `active`, `provisioning`, `unavailable`, `dunning_suspended`, `admin_suspended`, or `pending_deletion`. `pending_deletion` wins over both suspension states — it is terminal and changes which operations are possible. `unavailable` is described below. |
 | `delete_scheduled_at` | String (ISO 8601) / null | The frozen purge date once cancelled; `null` while live. |
@@ -144,23 +143,23 @@ outside the four-entry catalog** — the code path handles that explicitly as a 
 case (accounts on packages outside the catalog), so treat a null `key` as
 normal data, not an error, and key your own logic on `code` when you need to round-trip
 an unknown package. `label` falls back to the raw code and is `null` only when that is
-empty too; `code` is `null` when the mirror reports no package at all.
+empty too; `code` is `null` when the hosting server reports no package at all.
 
 **`local_package` is emitted on *any* disagreement**, not only the mirror-lag case. It
-appears whenever the package CloudPress last provisioned differs from the live mirror
-in either direction — including an out-of-band package change made on the hosting
-server that the mirror has *already* caught up with, where the stale value is
+appears whenever the package CloudPress last provisioned differs from the hosting server's
+cached account list in either direction — including an out-of-band package change made on the hosting
+server that the cached list has *already* caught up with, where the stale value is
 CloudPress's own. It is also never emitted on `provisioning` rows, which have no live
-mirror value to disagree with.
+live value to disagree with.
 
 - A just-ordered account appears with `state: "provisioning"` and the
-  mirror-sourced fields (`disk.used_mb`, `disk.quota_mb`, `server`) null and the
+  hosting-server fields (`disk.used_mb`, `disk.quota_mb`, `server`) null and the
   counters `0`, so a client that just POSTed can find its account before the hosting
-  mirror syncs.
+  server's account list refreshes.
 - **`state: "unavailable"`** rows are accounts that belong to the workspace but whose
-  record on the hosting side cannot be matched to them with certainty (for example, the
-  username matches more than one hosting record). They are shaped like `provisioning`
-  rows — mirror-sourced fields null or `0`, no `kind` — and nothing live is shown for
+  account cannot be read right now (its server did not answer) or cannot be matched to
+  exactly one server (for example, the username is found on several). They are shaped
+  like `provisioning` rows — hosting-server fields null or `0`, no `kind` — and nothing live is shown for
   them. They are filtered by `q` on the username only. Operations addressed to such a
   username are refused: an authorized caller gets **`503`** `cpanel_unavailable`, anyone
   else **`404`** `account_not_found`.
@@ -257,14 +256,16 @@ surfaces the same situation as `processing` with a populated
 **Codes:** `400` `missing_account` / `unknown_package` / `invalid_term` /
 `invalid_domain` / `product_unavailable` / `no_default_payment_method`; `401`
 `user_required`; `403` `cpanel_not_enabled` / `trial_account` / `not_authorized`; `422`
-`no_price_for_plan` / `domain_not_registered` / `domain_in_use` / `domain_dns_zone_exists` /
-`cart_add_failed` / `cart_pay_failed`; `503` `cpanel_unavailable`. Payment refusals use
+`no_price_for_plan` / `domain_not_registered` / `domain_in_use` / `domain_dns_zone_exists` / `domain_registered_elsewhere` /
+`cart_add_failed` / `cart_pay_failed`; `503` `cpanel_unavailable` (cPanel is not configured). Payment refusals use
 the codes listed under *Payment refusals* below.
 
 `invalid_domain` means `domain` is not a valid domain name; `domain_not_registered`
-means it is not registered anywhere; `domain_in_use` means it is already live on
-another hosting account; `domain_dns_zone_exists` means the name is not available as the
-main domain of a new account — choose a different domain.
+means it is not registered anywhere; `domain_in_use` means it is already a domain of
+a hosting account (the message names the account only when it belongs to your billing
+family); `domain_dns_zone_exists` means the name is not available as the main domain of
+a new account — choose a different domain; `domain_registered_elsewhere` means the name is
+registered by a workspace outside your billing family (nothing is charged).
 
 The `400` `no_default_payment_method` body carries a third key, **`remediation`**,
 alongside the usual `errors` and `code` — a human-readable string naming the fix
@@ -319,7 +320,7 @@ current term.
 
 `package` (required) is the only parameter — there is no `term`, `domain` or
 `callback` here, so this endpoint never returns `invalid_term`, `invalid_domain`,
-`domain_in_use` or `domain_dns_zone_exists`. Response is the same cart envelope as
+`domain_in_use`, `domain_dns_zone_exists` or `domain_registered_elsewhere`. Response is the same cart envelope as
 `POST`; see *Payment refusals* above for the refusals both can return. A mail-only
 account cannot be resized.
 
@@ -354,8 +355,7 @@ stays recoverable from the control panel until `delete_scheduled_at`.
 
 **Codes:** `400` `missing_account`, `401` `user_required`, `403` `cpanel_not_enabled` /
 `not_authorized`, `404`
-`account_not_found`, `422` `account_already_purged` (the account's local record is
-already gone from a completed purge) / `account_delete_failed`, `503`
+`account_not_found`, `422` `account_delete_failed`, `503`
 `cpanel_unavailable`.
 
 **This call is idempotent.** Repeating it on an account that is already pending
@@ -469,7 +469,7 @@ account answers `404` `account_not_found` here.
 
 #### GET .../domains — list the account's domains
 
-Read live from the hosting server (falling back to the mirror), so a domain added
+Read live from the hosting server (falling back to its cached copy), so a domain added
 through this API is visible as soon as the server has finished building it.
 
 ```json
@@ -629,11 +629,3 @@ itself created for the domain; the DNS zone and records you created are left in 
 `domain_remove_failed`; `503` `cpanel_unavailable`. `temporary_domain_not_removable`:
 the named domain is a temporary domain, which cannot be removed whatever type the
 domain list reports for it.
-
----
-
-### Billing webhooks
-
-cPanel account lifecycle emits its own outbound billing webhook — a third payload
-block alongside `site` and `domain`. See
-[Billing Webhooks → cPanel account events](webhooks.md#cpanel-account-events).

@@ -7,8 +7,7 @@ description: >-
   aliases, groups, mail logs — domains, DNS, orders/carts, backups, SSO, CDN,
   cache, edge rules, logs, Shield/WAF, metrics, tasks, accounts, users, domain
   registration), parameters, response shapes, error handling, async
-  task/registrar-process patterns, outbound billing webhooks (site, domain,
-  cPanel events), rate limiting, pagination, and the
+  task/registrar-process patterns, rate limiting, pagination, and the
   authorization/account/role/brand model. Also covers the CloudPress MCP
   (Model Context Protocol) server — connecting an MCP client (Claude
   Desktop/Cowork), the OAuth audience binding, JSON-RPC protocol, and tool
@@ -28,7 +27,7 @@ user-invocable: false
      same pass that bumps package.json, .claude-plugin/plugin.json, and
      CHANGELOG.md in the cloud-press/skills repo. -->
 
-*Verified against CloudPress platform release **2026.11.4**.*
+*Verified against CloudPress platform release **2026.11.20**.*
 
 # When to Use This Skill
 
@@ -39,7 +38,6 @@ Activate this skill when:
 - User asks about permissions, roles, or what their token can do
 - User is debugging a 400, 401, 402, 403, 404, 409, 422, 429, 502, or 503 from the API
 - User asks about async operations, task polling, registrar processes, or completion callbacks
-- User asks about **billing webhooks** (outbound site-subscription lifecycle webhooks configured on a billing plan) — what events fire, the payload shape, or why a domain/registrar event didn't produce one
 - User asks about **cPanel hosting accounts** through the API — ordering, resizing, domains, passwords, control-panel sessions
 - User asks about **Mailspace mail hosting** through the API — ordering or resizing a mailspace, or managing what is inside one: mailboxes, app passwords, mail rules, vacation responses, aliases, groups, mailing lists, masked emails, mail domains and their ownership verification, deleted-mail recovery, or delivery logs
 - User asks about a WordPress site's **transactional email** through the API — sender settings, send logs, mail metrics, or the sender-DNS check
@@ -208,7 +206,7 @@ There are **no default scopes** — every resource scope is opt-in. The complete
 |---|---|
 | `sites:read` | Site read + nested site reads (show/index, backups list, cache status, CDN status, variants list, tasks, edge-rules list, Shield reads, logs, **all four metrics endpoints** — resources, CDN, Shield, transactional mail — and the transactional-email overview and send logs). Note `POST /api/sites/:id/metrics/cdn` is a **read** despite the POST verb: the body carries the query window, and the scope it requires is `sites:read`. |
 | `sites:write` | Site + nested site writes (update/destroy, backups, backup exports, cache, restart, restore, edge rules, Shield writes, certificates, site-domain CRUD, variant change, SSH credential regeneration, transactional-email sender settings, **lifting** a transactional-email suspension — the endpoint is a `DELETE` that clears a hold, it does not apply one — and the sender-DNS re-check). **Not site creation** — `POST /api/sites` is a no-op stub returning `400`; sites are created by ordering one via `POST /api/orders`. |
-| `domains:read` | Domains list/show/query/available; domain-registration index/show/check/suggestions; contacts/hosts/processes reads |
+| `domains:read` | Domains list/show/query/available and contact requirements (`GET /api/domains/contact_requirements`); domain-registration index/show/check/suggestions; contacts/hosts/processes reads |
 | `domains:write` | Domain-registration mutations; domain-contact create/update/destroy/resend; host/process writes |
 | `dns:read` | DNS zones index/show/dns_stats; DNS records index/show |
 | `dns:write` | DNS zone & record create/update/destroy |
@@ -312,11 +310,11 @@ Removing a user's role on an account revokes their OAuth tokens and sessions for
 | `400` | Missing required header; invalid/no-op params; **order & site-resize validation errors** (unknown variant/location/term/product); `no_default_payment_method`; `billing_details_incomplete`; `invalid_nameservers` on a domain order; a non-numeric `days` on mail metrics (`invalid_days`); OAuth picker/DCR errors | `{"errors":["..."]}` often with a `"code"`; OAuth: `{"error":"...","error_description":"..."}` |
 | `401` | Authentication failed (no/invalid token, IP blocked, trial account, account mismatch); the workspace has been deleted (`workspace_archived`); admin-only endpoint with non-admin credential; an account endpoint refusing the caller (`forbidden`) or refusing to delete the caller's only remaining workspace (`last_workspace`); OAuth token bound to a non-`/api` audience; a domain-order or cPanel-write endpoint called with a system account-bearer key (`user_required`) | Empty + `WWW-Authenticate: Token realm="Application"`; `{"error":"invalid_token",...}` for the audience case; `{"errors":[...],"code":"..."}` for `user_required`, `workspace_archived`, `forbidden`, `last_workspace` |
 | `402` | Service suspended for unpaid invoice (dunning); registrar fee gate (privacy/registrant change) | `{"errors":["..."],"code":"service_suspended","invoice":{...}}` or `{...,"code":"payment_required","price":{...},"portal_url":"..."}` |
-| `403` | Insufficient role (`{"errors":["Not Authorized"]}`); OAuth scope failure; a header-less user key whose every account is a trial (`trial_account`); a checkout or plan change by a caller without billing permission (`billing_permission_required`, or `not_authorized` with a `code` on site plan-change and Mailspace purchase/resize); Shield not in plan / premium required; inside a mailspace — no edit permission (`not_authorized`), staff/dunning hold (`mailspace_suspended`), or soft-deleted (`pending_delete`) | `{"errors":["Not Authorized"]}` or `{"error":"insufficient_scope"/"shield_not_in_plan"/"shield_premium_required"}` |
+| `403` | Insufficient role (`{"errors":["Not Authorized"]}`); OAuth scope failure; a header-less user key whose every account is a trial (`trial_account`); reading orders, subscriptions or carts without billing-view rights on the workspace (`not_authorized` with a `code`); a checkout or plan change by a caller without billing permission (`billing_permission_required`, or `not_authorized` with a `code` on site plan-change and Mailspace purchase/resize); Shield not in plan / premium required; inside a mailspace — no edit permission (`not_authorized`), staff/dunning hold (`mailspace_suspended`), or soft-deleted (`pending_delete`) | `{"errors":["Not Authorized"]}` or `{"error":"insufficient_scope"/"shield_not_in_plan"/"shield_premium_required"}` |
 | `404` | Resource not found or not accessible to this token | Usually empty (`head`); some render `{"errors":[...]}` |
 | `409` | Conflict — Bunny resource not active (`cdn_not_active`, `shield_not_active`); registrar process already in flight (`registration_busy`); mailspace not yet in the mail platform (`not_provisioned`); a verification retry on a mailspace that is already set up (`already_provisioned`); the site's server is under maintenance or offline (`node_maintenance` / `node_offline`, with a `node_status` block) on backup update/delete, backup export, restore, SSH regeneration, SSO, and the cache endpoints — see [Node status](reference/endpoints-sites.md#node-status); an SSH regeneration already running (`ssh_regeneration_in_progress`); a checkout already in flight for the payer (`postpay_busy`, `bank_transfer_busy`, `sepa_checkout_busy`, `bank_transfer_in_progress`) | `{"error":"cdn_not_active"}` / `{"errors":[...],"code":"registration_busy",...}` |
 | `422` | Validation failure or permission restriction (e.g. inherited role, reseller-only, resize constraints); billing still settling (`billing_settling`); payment could not be initiated for an order/plan-change/domain order (`cart_pay_failed`); a checkout refused up front for the payer's billing state (e.g. `outstanding_balance_exceeded`, `payer_in_dunning`, `instant_payment_method_required` — the full list is in [Payment lanes and refusal codes](reference/endpoints-orders.md#payment-lanes-and-refusal-codes); `bank_transfer_failed` and `postpay_failed` mean **do not repeat**, check the orders first); canceling an order whose payment is still processing (`payment_processing`); a site's transactional email not provisioned (`mail_not_provisioned`) or not active (`mail_not_active`) | `{"errors":["..."]}`, often with a `"code"` |
-| `429` | The global rate limit (600/10min) — **empty body**. Also two per-endpoint limiters that *do* carry a body, both one run per 5 minutes: `POST /api/mailspace/:id/domains/dns_check` (per domain) and `POST /api/sites/:id/mail/dns_check` (per site, shared with the control panel); and `POST /api/sites/:id/ssh/regenerate`, one run per 5 minutes per site | Global: empty. The DNS checks: `{"errors":["..."],"code":"rate_limited"}`. SSH regeneration: the same plus `retry_after` (seconds) and a `Retry-After` header |
+| `429` | The global rate limit (600/10min) — **empty body**. Also two per-endpoint limiters that *do* carry a body, both one run per 5 minutes: `POST /api/mailspace/:id/domains/dns_check` (per domain) and `POST /api/sites/:id/mail/dns_check` (per site, shared with the control panel); and `POST /api/sites/:id/ssh/regenerate`, one run per 5 minutes per site; and `POST /api/orders/quote`, 30 per minute per workspace | Global: empty. The DNS checks and the quote limiter: `{"errors":["..."],"code":"rate_limited"}`. SSH regeneration: the same plus `retry_after` (seconds) and a `Retry-After` header |
 | `502` | Upstream failure — Bunny (CDN/Shield), the domain registrar, or the transactional-email provider. **The three use different body shapes**, so don't parse them with one branch. | Bunny: `{"error":"<message>"}` (a bare `error` string, no `code`). Registrar: `{"errors":["..."],"code":"..."}` — `registrar_unavailable`, `authcode_unavailable` (EPP-code fetch) or `process_unavailable` (process show/resend/cancel). Transactional email: `{"errors":["..."],"code":"log_search_failed"}` on `GET /api/sites/:id/mail/logs`. |
 | `503` | Platform maintenance (`maintenance`, with `Retry-After: 600`) on the customer `/api/*` endpoints and `/mcp`; feature disabled (`domain-registration` flag); no registrar configured for a TLD; mail hosting not configured (`stalwart_unavailable`) or the mailspace's mail server not matching its account (`mailspace_server_mismatch`) — both on **every** `/api/mailspace/:id/…` endpoint, reads included; a mail-domain DNS check whose lookups could not be read (`dns_unreadable`); transactional email not configured (`mailchannels_unavailable`); **any mail-server read or write that could not be performed** — as distinct from one the mail server refused — under a per-resource code, see the mailspace read-failure convention below | `{"errors":["..."],"code":"maintenance"/"feature_disabled"/"registrar_unavailable"/"missing_api_key"/"stalwart_unavailable"/"mailchannels_unavailable"/"mailboxes_unavailable"/"domains_unavailable"/"aliases_unavailable"/"groups_unavailable"/"mailing_lists_unavailable"/"archived_items_unavailable"/"forwarding_unavailable"/"mailspace_server_mismatch"/"dns_unreadable"/"…"}` |
 
@@ -462,7 +460,7 @@ GET /api/sites/:site_id/tasks/:id
 ```
 
 - **Permitted keys:** `url` (required) and `authorization` (optional, sent **verbatim** as the `Authorization` header). Any other key in the `callback` object is discarded. Only the three order-placing endpoints above consume a `callback`, so callbacks attach to **order** tasks only — it is ignored if sent anywhere else (a Mailspace purchase, for instance, does not accept one).
-- **What CloudPress sends:** `POST` to your `url` with body `{ "timestamp": <epoch int>, "success": <bool>, "data": <string or null> }` — no task id and no status. `success` is `true` only for `OK`; `FAILED` and `CANCELLED` both send `false`. `data` is the task's accumulated output at send time (`null` when empty). Headers: `Authorization` (verbatim, only if you supplied one) + `Accept: application/json`. Same outbound delivery layer as billing webhooks — 30s timeout, any 2xx counts as
+- **What CloudPress sends:** `POST` to your `url` with body `{ "timestamp": <epoch int>, "success": <bool>, "data": <string or null> }` — no task id and no status. `success` is `true` only for `OK`; `FAILED` and `CANCELLED` both send `false`. `data` is the task's accumulated output at send time (`null` when empty). Headers: `Authorization` (verbatim, only if you supplied one) + `Accept: application/json`. 30s timeout, any 2xx counts as
   success. **Retry backoff:** the wait is chosen from the age of the delivery's
   `timestamp` (5 / 10 / 15 minutes), which in practice means the first retry lands
   ~5 minutes after the failed attempt and every retry after that at 15-minute intervals.
@@ -472,7 +470,7 @@ GET /api/sites/:site_id/tasks/:id
 - **When it fires:** only on a **terminal** task transition — the task reaching `OK`,
   `FAILED`, or `CANCELLED`. Intermediate
   transitions such as `PENDING → RUNNING`, or a pause, queue **no** delivery. Expect
-  one callback per order task, not a status stream — but each terminal transition queues
+  one callback per order task, not a status stream (a combined `POST /api/orders` with domains or a mailspace places several orders, each with its own task, so the callback fires once for each) — but each terminal transition queues
   its own delivery with its own `timestamp`, so a task that settles again sends again.
   The callback is not readable back: `callback` keys are stripped from the task's `labels`.
 - **Mechanism:** the `callback` is stashed on the cart and stamped onto the order task,
@@ -620,4 +618,3 @@ the file.
 | Sites / Shield (WAF, DDoS, bots), Sites / Metrics / Shield | [`reference/endpoints-shield.md`](reference/endpoints-shield.md) |
 | Tasks, Sites / Metrics / Resources, Webhooks / Tasks | [`reference/endpoints-tasks.md`](reference/endpoints-tasks.md) |
 | MCP Server (Model Context Protocol) | [`reference/mcp-server.md`](reference/mcp-server.md) |
-| Billing Webhooks | [`reference/webhooks.md`](reference/webhooks.md) |

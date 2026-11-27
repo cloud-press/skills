@@ -8,7 +8,7 @@
 
 **Base route:** `/api/sites/:site_id/shield` — scopes `sites:read` / `sites:write`. Writes need `can_edit`; deletes need `can_destroy`. All calls are synchronous.
 
-**Plan gate.** Every endpoint under this base route — the shield zone itself plus `bot_detection`, `waf`, `waf_custom_rules`, `rate_limits`, `access_lists` and `events` — returns `403 {"error":"shield_not_in_plan"}` when the site's product doesn't include Shield. This describes the endpoints under this base route only; the `/api/sites/:site_id/metrics/shield` endpoints in the last section are outside it, and nothing here should be read as describing their plan behavior.
+**Plan gate.** Every endpoint under this base route — the shield zone itself plus `bot_detection`, `known_bots`, `waf`, `waf_custom_rules`, `rate_limits`, `access_lists` and `events` — returns `403 {"error":"shield_not_in_plan"}` when the site's product doesn't include Shield. This describes the endpoints under this base route only; the `/api/sites/:site_id/metrics/shield` endpoints in the last section are outside it, and nothing here should be read as describing their plan behavior.
 
 **Role is checked before plan.** The site-role filters run ahead of the plan gate, so a read-only collaborator on a site whose plan lacks Shield gets `403 {"errors":["Not Authorized"]}` and **never** sees `shield_not_in_plan`. The two 403s have different body shapes — an `errors` **array** for the role failure, an `error` **string** for the plan failure — so match on the shape, not just the status.
 
@@ -35,6 +35,17 @@
 #### Bot detection
 - `GET .../shield/bot_detection` — config
 - `PATCH .../shield/bot_detection` — **premium-only** (`403 shield_premium_required`). Params: `execution_mode`, `request_integrity_sensitivity`, `ip_address_sensitivity`, `browser_fingerprint_sensitivity`, `browser_fingerprint_aggression`, `browser_fingerprint_complex_enabled`.
+
+#### Known bots
+Per-category and per-bot actions for known crawlers (search engines, AI scrapers, link previews and so on). Not premium-gated: base-tier Shield can use all five routes. The write routes need `can_edit` (checked before the plan gate, like the rest of this base route).
+
+- `GET .../shield/known_bots` — scope `sites:read`. Returns `{ "categories": [ … ] }` in the upstream camelCase shape, ordered by category id. Each category carries `category` (integer id), `categoryAction` (`0` none, `1` block, `2` allow) and `bots`; each bot carries `botId`, `userAgentMatch`, `isVerifiable`, `action` (`0` follow the category, `1` block, `2` allow, `3` ignore) and `bunnyDefaultAction` (the action a reset restores). Two internal categories (ids `0` and `255`) are never listed. Errors: `403 shield_not_in_plan`, `409 shield_not_active`, `502` upstream.
+- `PATCH .../shield/known_bots/categories/:id` — scope `sites:write`. Param `action` (Integer): `0` none, `1` block, `2` allow. `:id` is a category id from the list (`1`–`7` are accepted). **Setting a category to block or allow clears every bot-level setting in that category that equals the new action, and that cannot be undone except by a reset.**
+- `POST .../shield/known_bots/categories/:id/reset` — scope `sites:write`, no body. Puts the category back to `0`, then restores each bot whose action differs from its `bunnyDefaultAction`, one upstream call at a time. If one fails the response is `502` with `{"error":"Reset N of M bots: <reason>"}` and the bots already restored stay restored.
+- `PATCH .../shield/known_bots/bots/:id` — scope `sites:write`. Param `action` (Integer): `0` follow the category, `1` block, `2` allow, `3` ignore. `:id` is a `botId` from the list.
+- `POST .../shield/known_bots/bots/:id/reset` — scope `sites:write`, no body. Restores the bot's `bunnyDefaultAction`; a bot already behaving as its default is a successful no-op.
+
+All four writes return **`200`** `{ "category": { … } }` — the affected category (for a bot, the one it belongs to) re-read in the same shape as the `GET`. If the write succeeded but the re-read failed, the response is `200` with the write's own result instead (a different shape: for a category reset `{"reset":N,"total":M}`, for the other writes the upstream result), so check that `category` is an object before reading it. Ids and actions must be integers (a JSON integer or a string of digits); anything else, an unknown category or bot id, or an out-of-range action returns **`422`** `{"error":"…","code":"invalid_input"}`. A write on a site whose zone isn't provisioned returns `409 {"error":"shield_not_active"}`; other upstream failures return `502`.
 
 #### WAF
 - `GET .../shield/waf` — WAF config. **Does not return `409`.** Every failure on this route lands on `502`: with no pull zone the body is `{"error":"Not configured"}`, and a genuine upstream failure returns the upstream error text under the same `error` key and the same status. So a `502` here cannot tell you which of the two happened — call `GET /api/sites/:site_id/shield` if you need to distinguish "not provisioned" from "upstream broken".

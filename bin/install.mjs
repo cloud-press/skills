@@ -220,7 +220,6 @@ const TOPIC_TABLE = [
   ['CDN, cache, edge rules, logs; Shield (WAF, bots)', 'reference/endpoints-cdn.md, reference/endpoints-shield.md'],
   ['Async tasks and metrics', 'reference/endpoints-tasks.md'],
   ['MCP server and tool catalog', 'reference/mcp-server.md'],
-  ['Billing webhooks', 'reference/webhooks.md'],
 ];
 
 function pointerTable() {
@@ -250,7 +249,7 @@ function agentsBlock() {
 function cursorRule() {
   return [
     '---',
-    'description: CloudPress REST API reference (sites, DNS, domains, orders, cPanel, Mailspace mail hosting, transactional email, CDN, Shield, webhooks, MCP)',
+    'description: CloudPress REST API reference (sites, DNS, domains, orders, cPanel, Mailspace mail hosting, transactional email, CDN, Shield, MCP)',
     'globs:',
     'alwaysApply: false',
     '---',

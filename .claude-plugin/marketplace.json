@@ -10,7 +10,7 @@
     {
       "name": "cloudpress-api",
       "source": "./",
-      "description": "Reference for the CloudPress REST API: authentication and OAuth 2.1 scopes, sites, domains, DNS, orders and carts, backups, CDN and cache, Shield WAF, metrics, async tasks, accounts and users, billing webhooks, and the CloudPress MCP server.",
+      "description": "Reference for the CloudPress REST API: authentication and OAuth 2.1 scopes, sites, domains, DNS, orders and carts, backups, CDN and cache, Shield WAF, metrics, async tasks, accounts and users, and the CloudPress MCP server.",
       "author": {
         "name": "CloudPress",
         "url": "https://cloudpress.com"
