@@ -50,8 +50,8 @@ spans every mailspace that credential's user can reach.
 `GET .../masked_emails` — return the full set in one array, with no `page`,
 no `per_page`, and no pagination metadata of any kind in the body. `GET .../logs`
 is a single fixed-size read (see that section). The upstream caps that *do* bound
-these lists are documented per endpoint; they are ceilings, not pages, and there is
-no way to reach past them.
+the ceilings that do bound these lists are documented per endpoint; they are ceilings,
+not pages, and there is no way to reach past them.
 
 The `/api` rate limit (600 requests per 10 minutes) applies to all of it.
 
@@ -109,11 +109,8 @@ aliases.
 own mail-server credential being refused — on a read there is no useful difference
 between "no answer" and "an answer about our request rather than your aliases".
 
-**Ceiling.** Each principal read is capped at 500 upstream rows. Mailboxes and groups
-come out of the **same** capped query and are separated afterwards by type, so the 500
-is shared between them: a mailspace with 500+ mailboxes can return no group aliases at
-all. Mailing lists have their own 500. **The cap is the one way this list is still
-quietly short** — truncation is silent, unlike a failed read.
+The list is complete: a read that returns only part of what the mail server holds is
+refused (`503` `aliases_unavailable`), never answered short.
 
 **Codes:** **`503`** `aliases_unavailable`.
 
@@ -154,8 +151,8 @@ that was established and nothing else, both values lowercased.
 **Codes:** **`400`** `address_blank`, **`400`** `target_blank`, **`422`**
 `invalid_alias`, **`503`** `aliases_unavailable`.
 
-**`invalid_alias` means the mail server answered and one of the three checks genuinely
-failed.** All three are live reads, and a read that could not be made answers **`503`**
+**`invalid_alias` means the mail server answered and refused: one of the three checks
+failed, an address is malformed, or the mail server refused the write.** All three are live reads, and a read that could not be made answers **`503`**
 `aliases_unavailable` instead — so this code never stands in for "we could not ask". That
 matters most on the first check: an unreachable mail server used to make the domain gate
 report *"`example.com` isn't one of this Mailspace account's domains. Add the domain first"*, a
@@ -283,10 +280,9 @@ retryable, and both exist so the endpoint never reports a confident lie.
 Each guard covers its own read alone: a failure anywhere else in the action is a genuine
 `500`.
 
-**Ceiling.** The group list and the member tally are two separate capped reads, each
-bounded at 500 upstream rows, and both draw from the same account/group population.
-A mailspace with more than 500 accounts and groups combined can therefore see groups
-missing from the list *and* `member_count` under-reported on the groups it does see.
+**Ceiling.** The group list is complete, but the member tally behind `member_count` is
+one read bounded at 500 upstream rows. A mailspace with more than 500 accounts and groups
+combined can therefore see `member_count` under-reported on the groups it lists.
 
 #### GET /api/mailspace/:mailspace_id/groups/:stalwart_id — one group with members
 
@@ -345,7 +341,7 @@ lying, and treat that as the authoritative membership.
 | `domain` | String | No | Used only when `email` has no `@`. |
 | `description` | String | No | |
 | `aliases` | `Array<String>` | No | Blank entries are discarded before the write. |
-| `members` | `Array<String>` | No | Mailboxes in this mailspace only. Blank entries discarded. |
+| `members` | `Array<String>` | No | Addresses of accounts in this mailspace (not aliases, not outside addresses). Blank entries discarded. |
 
 **`name` is the description fallback, not the display name field and not the
 address.** The stored display name is `description` if present, otherwise `name`. The
@@ -359,12 +355,13 @@ dropped — the write is refused before it is attempted, because the mail server
 otherwise accept the create and discard the unresolvable member without saying so.
 
 **Codes:** **`400`** `email_blank`, **`400`** `name_blank`, **`422`**
-`group_create_failed`. That one code covers four distinct situations: a domain that is
+`group_create_failed`. That one code covers several distinct situations: a domain that is
 not in this mailspace; the group's address, or any alias sent with it, already in use by a mailbox, group or
 mailing list in the mailspace;
-a submitted member that is not a mailbox here; and a mail-server read failure during
-the pre-write member check ("We couldn't verify the selected members just now"). The
-message distinguishes them; the code does not.
+a submitted member that is not an account here; and a mail-server read failure during
+the pre-write member check ("We couldn't verify the selected members just now"); and a
+failure adding a member after the group was created, which leaves the group in place (re-read the group list
+after any `422`). The message distinguishes them; the code does not.
 
 **The `201` body is a read-back and can be degenerate.** The upstream create returns no
 id, so the new group is read back from the principal list to supply one. If that
@@ -495,8 +492,7 @@ the same predicate.
 **Unlike the groups index, this index carries the full `members` list** — there is no
 separate show call needed to see recipients.
 
-**Ceiling.** One capped read, bounded at 500 lists. Truncation at the cap is silent — it
-is the one way this list is still quietly short.
+The list is complete: a partial read is refused (`503` `mailing_lists_unavailable`), never answered short.
 
 **Codes:** **`503`** `mailing_lists_unavailable` — the list read could not be performed.
 The read is strict, so an empty `mailing_lists` array in a `200` is authoritative and
@@ -598,12 +594,12 @@ mail-server Enterprise object. There is no capability field in any response body
 capability probe, and no dedicated error code. What you observe on a build that does
 not license them:
 
-- `GET .../masked_emails` → **`200`** with `{"masked_emails": []}`.
+- `GET .../masked_emails` → **`200`** with `{"masked_emails": []}`. (This read never answers `503`: a failed read also returns `[]`.)
 - `POST .../masked_emails` → **`422`** `masked_email_create_failed`, with the mail
   server's own rejection text in `errors[0]`.
 
-So on the read, "not licensed" and "none created" are **indistinguishable** — an empty
-array proves neither. If a client must know, attempt a create and read the code.
+So on the read, "not licensed", "none created" and a failed read are **indistinguishable** — an empty
+array proves none of them. If a client must know, attempt a create and read the code.
 
 #### GET /api/mailspace/:mailspace_id/masked_emails — list masked addresses
 
@@ -647,7 +643,7 @@ mail-server object is gone.
 Every key above is **always present**; a missing value is `null`, never an absent key.
 
 **Ceiling, and it is not per-mailspace.** The upstream query is **server-wide** — it
-filters by mail account, not by mailspace — and is capped at 2000 rows *before* this
+is not filtered by mailspace — and is capped at 2000 rows *before* this
 mailspace's rows are selected out of it. On a mail server holding more masked addresses
 than that, rows belonging to this mailspace can be missing from the response, and
 nothing in the payload signals the truncation.
@@ -869,7 +865,7 @@ structurally identical and are told apart by `source`.
 | `subject` | String | |
 | `size` | Integer | |
 | `flags` | `Array<String>` | `[]` when there are none. A trace-derived bounce carries `["dsnSent"]`. |
-| `recipients` | `Array<Object>` | Scrubbed the same way as a trace's `to`. On an `issues` row derived from a trace, only the **failing** recipients appear. |
+| `recipients` | `Array<Object>` | Scrubbed the same way as a trace's `to`. On an `issues` row derived from a trace there is a single entry: its `address` is the whole comma-joined recipient string and its `status` is `PermanentFailure`. |
 | `events` | `Array<Object>` | The SMTP log. **`[]` on every `queue` row**, and on `issues` rows whose `source` is `queue`; populated only on `issues` rows whose `source` is `trace`. |
 
 **`source` is the discriminator for two things at once:** whether the row can still
@@ -907,6 +903,6 @@ a missing upstream value is `null` rather than an absent key:
 | `response_hostname` | String / null | The server that answered. |
 | `message` | String / null | The SMTP response text, falling back to the error message. |
 
-On a trace-derived `issues` row every one of those five can be `null` at once, when the
-SMTP log carried no failure detail — the row is still a genuine permanent failure, and
-its `events` array is where the detail lives.
+On a trace-derived `issues` row, `error` is `null` when the SMTP log carried no failure
+detail — the row is still a genuine permanent failure, and its `events` array is where the
+detail lives. When it is present there, `type` is always `null`.

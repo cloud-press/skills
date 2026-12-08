@@ -8,6 +8,59 @@ which CloudPress platform release its API reference describes; that is recorded
 separately, near the top of `skills/cloudpress-api/SKILL.md`, and is called out
 in each entry below.
 
+## [2026.12.0] - 2026-12-07
+
+Suspended-workspace and unverified-email refusals, CDN settings, domain redirects, scope
+narrowing, MCP argument validation, and a batch of new refusal codes.
+
+**API reference verified against CloudPress platform release 2026.12.3.**
+
+### Added
+
+- **Suspended users and workspaces**: `401` `user_suspended` / `workspace_suspended` for
+  keys and tokens bound to one, `403` `workspace_suspended` when a request names a suspended
+  workspace by id, and suspended workspaces' domains, zones and mailspaces drop out of lists.
+- **Unverified email**: `403` `email_unverified` on checkout, plan resize, Mailspace and cPanel
+  orders and resizes, registrant change and role invitations.
+- **CDN settings** (`reference/endpoints-cdn.md`): `GET` / `PATCH /api/sites/:id/cdn/settings`
+  (blocked countries, regions served, error pages, Optimizer tuning), plus the MCP tools
+  `get_cdn_settings` and `update_cdn_settings`.
+- **Edge rules**: customer-only rules, `action_not_offered`, `reserved_description`,
+  `invalid_edge_rule` and `invalid_edge_rule_id`.
+- **Domain redirects**: `hostname_redirected`, `record_managed_by_redirect`, and zone and
+  workspace delete blockers.
+- **Checkout re-pricing**: `prices_changed`, `reprice_failed`, `resize_cart_mixed`,
+  `resize_shared_subscription`, and the site resize codes `resize_in_progress`,
+  `site_resize_unavailable`, `site_resize_failed`.
+- **Callbacks**: `422` `callback_url_refused` for non-https, credentialed or private URLs.
+- **Domains**: `renewal_unpaid`, `renewal_in_progress`, `recovery_transfer_pending`,
+  contact `ignored_fields`, and resend-verification refusals.
+- **Site domains**: takeover codes and the `202` `takeover_queued` shape.
+- **DNS**: `zone_rate_limited`, `invalid_zone`, `record_type_not_allowed`.
+- **OAuth**: granted scopes are narrowed to the user's role.
+- **MCP server** (`reference/mcp-server.md`): tool arguments are validated against their input
+  schema, with one error line per problem; the catalog now lists 75 tools.
+- **Mail rules** (`reference/endpoints-mailboxes.md`): code mode (`/mail_rules/code`), `match_type`
+  `always`, writable `header` conditions, the `redirect_budget` shared with forwarding, `409`
+  `code_mode` on rule writes, and vacation `code_expansion`.
+- **Forwarding**: several addresses per mailbox (`addresses`, `max_addresses`, `too_many_addresses`).
+- **Deleted mail**: archived items include group mail and need edit access to read.
+- **Orders**: `ignored_fields` for the billing contact, `order_not_cancellable`,
+  `promo_code_covers_nothing`; a Mailspace joining a subscription is an ordinary priced line.
+- **cPanel**: `hostname_redirected` on create and add-domain.
+
+### Changed
+
+- **cPanel**: changing the password needs edit access instead of a billing role.
+- **Mailspace lists**: alias, group, mailing-list and mailbox lists are no longer described as
+  silently capped; domain verification `GET` answers `200` after provisioning.
+- **API keys**: creating or editing a key through the API always answers `403` `portal_required`;
+  list, view and delete remain.
+- **Shield**: `plan_type` is no longer accepted; turning on `whitelabel_response_pages` needs a
+  premium package.
+- **Domains**: `epp_code`, `transfer_out` and `push_transfer` need a billing role.
+- **Sites**: `ssh.password` is returned only to users who can edit the site.
+
 ## [2026.11.2] - 2026-11-27
 
 Shield known-bot controls, a quote endpoint for orders, billing-permission refusals, and

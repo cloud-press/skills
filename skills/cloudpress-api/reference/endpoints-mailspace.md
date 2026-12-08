@@ -12,7 +12,7 @@ domains inside a mailspace, the two ownership-verification flows, and the hard-d
 
 `X-Auth-Account` is **not required** on these routes: the GUID is resolved against the
 mailspaces the credential can reach (its account's, or — for a user/session/OAuth
-credential sent without the header — every mailspace across the user's workspaces).
+credential sent without the header — every mailspace across the user's workspaces except those of a suspended workspace, which answer `404`).
 Sending it is harmless.
 
 **Scopes.** Reads take `mailspace:read`, mutations take `mailspace:write`. Per action:
@@ -231,7 +231,7 @@ Endpoint-specific codes: **404** `unknown_domain`.
 **A `503` `stalwart_unavailable` here can mean two different things.** Besides gate 1
 (mail server not configured), the same code and status are returned when the
 mail-server lookup for this name fails *and* no pending row by that name exists.
-The local table is consulted first, so a pending domain keeps resolving through a
+The mail server is asked first, and the pending row is the fallback when that lookup fails or finds nothing, so a pending domain keeps resolving through a
 mail-server blip — which is what lets a client poll a verification in progress
 regardless of mail-server health.
 
@@ -252,7 +252,7 @@ curl -X POST -H "Authorization: Bearer $CLOUDPRESS_TOKEN" \
 Returns **`201`** with the same `{"domain": …}` envelope as show — but **which shape you
 get depends on ownership**, and that is the branch to program against:
 
-- **The workspace's billing family is the registrar of record for the domain with
+- **The workspace's billing family (or an ancestor workspace the caller administers) is the registrar of record for the domain with
   CloudPress** (and the registration has not been released) → ownership is already
   proven, the domain is created on the mail server immediately, and you get the
   **served** shape with `state: "served"`. Nothing to publish, no verification step. The
@@ -409,12 +409,12 @@ Record row fields:
 | `type` | String | `MX`, `A`, `AAAA`, `TXT` or `CNAME`. `SRV` rows (and a `TXT` row at `_smtp._tls`, purpose `TLS reporting`) appear **only** when the customer has switched on the optional extra records for that domain in the control panel; there is no API to switch them on. An `SRV` row's `value` is the whole `"priority weight port target"` string and its `priority` is that first number. |
 | `name` | String | The fully-qualified owner name to create the record at. |
 | `value` | String | The value to publish. |
-| `priority` | Integer / null | `10` on the MX row; explicit **`null`** on every other type. |
+| `priority` | Integer / null | `10` on the MX row; explicit **`null`** on every other type except `SRV`, where it is the first number. |
 | `purpose` | String | Human label for the row, e.g. `Mail delivery`, `SPF – authorised senders`, `DKIM – message signing`, `Webmail`, `Outlook autodiscover`. Display text — do not key logic on it. |
 | `optional` | Boolean | `true` on the IPv6 `AAAA` row, the `autoconfig` and `autodiscover` `CNAME` rows, and any extra-record row. Optional rows are shown with their own status but never count toward `detected` / `total` or gate `all_detected`: a domain reachable over IPv4 is working mail, and the client-configuration records only save a customer typing server settings by hand. The `webmail` `CNAME` is **not** optional — without it the domain has no webmail. |
 | `placeholder` | Boolean | `true` when the DKIM `value` is an instructional stand-in rather than a real signing key (the mail server's zone could not be read, or the mailspace is not provisioned). **Never publish a row with `placeholder: true`** — re-request until it is `false`. |
 | `status` | String | `managed: false` only — `ok`, `suboptimal`, `warning`, `mismatch`, `missing`, `propagating`, `unknown` or `unchecked` (no probe has covered this row yet). `warning` and `suboptimal` are **MX-only**: `warning` means CloudPress is the primary MX and a lower-priority backup MX is also published; `suboptimal` means the MX delivers to CloudPress under a name other than the canonical exchange, so the domain earns no DANE. Both are working domains and **count as detected**. `propagating` means public DNS still answers wrongly but the domain's own nameservers already serve the expected record — it does **not** count as detected yet. `unknown` means the lookup for that row could not be read, which is not the same as `missing`. A client switching on `status` needs a default branch. |
-| `found` | String / null | `managed: false` only. The live value that was seen instead (an MX row's value is preference-prefixed). Non-null on `mismatch` and on a non-`ok` MX verdict; **`null`** on `ok`, `missing`, `unknown` and `unchecked`. |
+| `found` | String / null | `managed: false` only. The live value that was seen instead (an MX row's value is preference-prefixed). Non-null on `mismatch` and on a non-`ok` MX verdict; **`null`** on `ok`, `missing` and `unchecked`, and on `unknown` except an MX row, which carries the set it saw. |
 | `notes` | `Array<String>` | `managed: false` only. **Always present**, `[]` when empty. Observations about the MX set, independent of `status`: `legacy_target`, `resolves_to_us`, `backup_mx`, `cpanel_filter`, `outranked`. The set may grow — branch with a default. `cpanel_filter`: the old cPanel mail filter is in the MX set at some preference, which makes the row `mismatch` (it is not counted as `backup_mx`). `outranked`: another MX outranks or ties CloudPress's. `cpanel_filter` **without** `outranked` means CloudPress still wins precedence and mail arrives — remove the filter's records; the row still does not count toward `detected`. |
 
 **`caa.status`** is advisory and gates nothing — it is deliberately outside `records`
@@ -617,8 +617,8 @@ registrar of record for the domain it bought mail on.
 **This is the one place in this file where gate 7 (`not_provisioned`) does not apply**
 — it is the endpoint that gate sends an unprovisioned mailspace to. Gates 1–6 all
 apply. The inverse condition has its own answer: on an already-provisioned mailspace
-every verb returns **409**
-`{"errors":["This Mailspace account is already set up — its domain needs no verification."],"code":"already_provisioned"}`.
+`POST` and `DELETE` return **409**
+`{"errors":["This Mailspace account is already set up — its domain needs no verification."],"code":"already_provisioned"}`; `GET` answers **200** with `state: "provisioned"` and no `txt_*` keys.
 
 | Verb | Meaning |
 |---|---|
@@ -663,7 +663,7 @@ every verb returns **409**
 | `awaiting_verification` | The TXT record has not been seen. | Publish `txt_host`/`txt_value`, then `POST` here. |
 | `provisioning` | Verified; the mail-server tenant is being built. | Poll. |
 | `provision_failed` | Verified, but setup errored. `provision_error` carries the message. | `POST` here to retry. |
-| `provisioned` | Done — the rest of the mailspace endpoints are live. | Nothing. Further calls to this resource return `409` `already_provisioned`. |
+| `provisioned` | Done — the rest of the mailspace endpoints are live. | Nothing. `POST` and `DELETE` return `409` `already_provisioned`; `GET` keeps answering `200`. |
 
 #### POST .../domain_verification — verify and provision
 

@@ -36,6 +36,8 @@ The `pdx` / `basic` values above are this deployment's seeded catalog; read the 
 
 **Base route:** `/api/accounts` — **OAuth-blocked** (session/API-key only).
 
+**Suspended workspaces.** Addressing a workspace that staff have suspended — by id on show, update, delete, its roles and its move, or as the `parent_account_guid` of a move — answers **`403`** `{"errors":["This workspace is suspended."],"code":"workspace_suspended"}` (staff are exempt). A credential bound to a suspended workspace is refused earlier with `401` `workspace_suspended` (see [Authentication](../SKILL.md#authentication)).
+
 #### GET /api/accounts
 List accounts the token's user can access. Returns `{ "accounts": [ ... ] }`, where each entry is the account object below **without** `account_roles` or `move` — only the single-account view adds those keys. Deleted workspaces (see `DELETE /api/accounts/:id`) are not listed.
 
@@ -93,11 +95,11 @@ Create an account. Two modes:
 - **Top-level** — no `X-Auth-Account`; requires admin user.
 - **Sub-account** — `X-Auth-Account` = parent GUID; requires admin role on parent AND parent must be a reseller. The new sub-account is placed on the reseller's brand (the same brand a user created through `POST /api/users` gets).
 
-**`201`** with the account object. **`401`** `{"errors":["Not authorized."],"code":"forbidden"}` when the caller is not an admin of the reseller named in `X-Auth-Account`, or (with no `X-Auth-Account`) is not an admin user. **`422`** `{"errors":["..."],"code":"account_invalid"}` when the account fails validation. **`422`** `inherit_billing_invalid` when `inherit_billing` is not a boolean; **`422`** `inherit_billing_requires_parent` when it is `true` for a top-level workspace (an admin caller with neither `X-Auth-Account` nor `parent_account_guid`).
+**`201`** with the account object. **`401`** `{"errors":["Not authorized."],"code":"forbidden"}` when the caller is not an admin of the reseller named in `X-Auth-Account`, or (with no `X-Auth-Account`) is not an admin user. **`422`** `{"errors":["..."],"code":"account_invalid"}` when the account fails validation. **`422`** `inherit_billing_invalid` when `inherit_billing` is not a boolean; **`422`** `inherit_billing_requires_parent` when it is `true` for a top-level workspace (an admin caller with neither `X-Auth-Account` nor `parent_account_guid`). **`429`** `{"errors":["Too many workspaces created recently. Try again later."],"code":"rate_limited"}` when the calling user has created too many workspaces recently.
 
 | Param | Type | Required | Notes |
 |-------|------|----------|-------|
-| `account.name` | String | Yes | |
+| `account.name` | String | Yes | Must not contain `://`, `www.` or `<` / `>` — such a name is refused with `422` `account_invalid`. The same rule applies on rename (`PATCH`). A domain-style name without those is allowed. |
 | `account.inherit_billing` | Boolean | No | Default `false`: the new workspace pays for itself. `true`: it is billed to the workspace above it, on that workspace's plan. `"true"`/`"false"` and `"1"`/`"0"` are accepted; `null` counts as `false`. Fixed once the workspace exists. |
 
 (`name` and `inherit_billing` are the only params accepted from non-admin callers. Admin callers may additionally set `is_trial`, `trial_start`, `trial_end`, `reseller`, `reseller_bill_trial`, `billing_plan_id`, `parent_account_guid`. `term` is **not** an accepted create/update param.)
@@ -171,7 +173,7 @@ Delete (archive) an **empty** workspace. Nothing is hard-deleted: invoices and t
 | `422` | `move_in_progress` | A workspace move involving it is still open. |
 | `422` | `already_archived` | Admin callers only: it is already deleted. |
 
-`workspace_not_empty` adds a `blockers` array of `{ "code": "...", "count": <integer> }`, where `code` is one of `sub_workspaces`, `sites`, `cpanel_accounts`, `mailspaces`, `domain_registrations`, `dns_zones`, `domains`, `subscriptions`, `invoices`, `dunning_cases`, `disputes`, `cart_checkouts`, `managed_users`, `tasks`, `reseller_billing_plan`. Error bodies are `{ "errors": ["..."], "code": "..." }`.
+`workspace_not_empty` adds a `blockers` array of `{ "code": "...", "count": <integer> }`, where `code` is one of `sub_workspaces`, `sites`, `cpanel_accounts`, `mailspaces`, `domain_registrations`, `dns_zones`, `domain_redirects`, `domains`, `subscriptions`, `invoices`, `dunning_cases`, `disputes`, `cart_checkouts`, `managed_users`, `tasks`, `reseller_billing_plan`. Error bodies are `{ "errors": ["..."], "code": "..." }`.
 
 **Using a deleted workspace.** A user API key or OAuth token that resolves to a deleted workspace — a deleted `X-Auth-Account`, or an OAuth token issued for it — is refused with **`401`** `{"errors":["This workspace has been deleted."],"code":"workspace_archived"}`. Retrying cannot succeed.
 
@@ -218,7 +220,7 @@ Check `move.cancelable` on the account first. Error bodies are `{ "errors": ["..
   ```json
   { "email": "user@example.com", "user_role_id": 2 }
   ```
-  The invitee **does not have to be an existing user**: on a lookup miss an unverified user record is created for that address. Either way the call then creates an invitation and emails it — **no role row exists until the invitee accepts**, so the invited address does **not** appear in `GET .../roles` in the meantime, and `202` means "invitation sent", not "user added". Failures come back as `422 { "errors": ["..."] }` — for example `"Missing role"` when `user_role_id` matches no role, `"Missing user information"` when `email` is blank.
+  The invitee **does not have to be an existing user**: on a lookup miss an unverified user record is created for that address. Either way the call then creates an invitation and emails it — **no role row exists until the invitee accepts**, so the invited address does **not** appear in `GET .../roles` in the meantime, and `202` means "invitation sent", not "user added". Refused **`403`** `{"errors":["..."],"code":"email_unverified"}` when the inviting user's own email address is not verified. Other failures come back as `422 { "errors": ["..."] }` — for example `"Missing role"` when `user_role_id` matches no role, `"Missing user information"` when `email` is blank.
 - `PATCH /api/accounts/:account_id/roles/:user_id` — change role. Returns **`200`** with the account-role object above; validation failure → `422 { "errors": [...] }`.
   ```json
   { "account_role": { "user_role_id": 3 } }
@@ -233,22 +235,14 @@ Use `GET /api/user_roles` for valid `user_role_id` values.
 
 **Base route:** `/api/api_keys` — for the authenticated user. **OAuth-blocked.**
 
+API keys are **created and edited in the dashboard, not through the API.** `POST /api/api_keys` and `PATCH /api/api_keys/:id` always answer **`403`** `{"errors":["API keys are created and edited in the portal."],"code":"portal_required"}` to any API-key caller, so a key cannot mint a successor or change another key's IP allowlist. Listing, viewing and deleting stay available:
+
 - `GET /api/api_keys` — list (no token value)
 - `GET /api/api_keys/:id` — view (no token value)
-- `POST /api/api_keys` — create; **token returned only on creation**
-  ```json
-  { "api_key": { "name": "My Integration", "allowed_ips": ["203.0.113.7", "198.51.100.0/24"] } }
-  ```
-- `PATCH /api/api_keys/:id` — rename and/or replace the IP allowlist
 - `DELETE /api/api_keys/:id` — delete. Returns **`202`**.
+- `POST /api/api_keys`, `PATCH /api/api_keys/:id` — **`403`** `portal_required`, always.
 
-Keys created here are always non-admin and non-system (`is_admin` / `system_managed` are forced `false`).
-
-Every key object carries `id`, `name`, `created_at`, `updated_at` and `allowed_ips` (plus `token` on create only).
-
-**`allowed_ips`** is an array of IPv4/IPv6 addresses or CIDR ranges (up to 20) the key may be used from; `[]` means any address may use it. On **create** and **update**, a list **replaces** the whole allowlist, and `[]` or `""` clears it. On **update**, omitting `allowed_ips` leaves it unchanged (a rename never clears it). One malformed entry fails the whole call and nothing is saved. Entries are returned normalized.
-
-Failures are **`422`** `{ "errors": ["..."], "code": "..." }` with `code` `invalid_api_key` (the key itself failed validation), `invalid_allowed_ips` (an entry is not a valid address or range) or `too_many_allowed_ips` (more than 20).
+Every key object carries `id`, `name`, `created_at`, `updated_at` and `allowed_ips`; the secret token is never returned by the API. **`allowed_ips`** is an array of IPv4/IPv6 addresses or CIDR ranges the key may be used from; `[]` means any address may use it.
 
 ---
 

@@ -37,6 +37,37 @@
 - `PATCH .../cdn/caching` — update. Scope `sites:write` (+ edit permission). **Partial** — only the keys you send are written (the update is forwarded upstream as a sparse write; unsent keys keep their current value, and a key sent as `null` counts as unsent). A body with no recognized keys writes nothing and still returns `200` with the current settings. Returns the refreshed settings (same shape as GET). Permitted fields: the scalar/boolean keys above plus the two arrays `cookie_vary_parameters[]` and `query_string_vary_parameters[]`. `cache_expiration` is seconds (`-1` = respect origin, `0` = cache nothing).
 - `POST .../cdn/caching/purge` — purge the entire pull-zone cache. Scope `sites:write` (+ edit permission). Sync; **`200`** with an empty body.
 
+#### CDN settings
+
+**Base route:** `/api/sites/:site_id/cdn/settings` — blocked countries, delivery regions, error pages and (on packages that include it) the Optimizer. **Distinct from** `cdn/caching` above. Both routes require **CDN active** (`409` `{"error":"cdn_not_active","code":"cdn_not_active"}`).
+
+- `GET .../cdn/settings` — scope `sites:read`.
+  ```json
+  { "blocked_countries": ["NL"],
+    "geo_zones": { "eu": true, "us": true, "asia": true, "sa": true, "af": true },
+    "error_page_whitelabel": false, "error_page_custom_enabled": false, "error_page_custom_code": "",
+    "optimizer_in_plan": true, "error_page_whitelabel_in_plan": false,
+    "optimizer_image_quality": 85, "optimizer_mobile_image_quality": 70,
+    "optimizer_desktop_max_width": 0, "optimizer_mobile_max_width": 0,
+    "optimizer_webp": true, "optimizer_minify_css": false, "optimizer_minify_js": false,
+    "optimizer_prerender_html": false }
+  ```
+  The `optimizer_*` image, width, `webp` and minify keys are present only when `optimizer_in_plan` is `true`; `optimizer_prerender_html` is also reported on a package without the Optimizer when it is on. The payload can carry further keys beyond those listed — ignore keys you do not recognize. `503` `{"error":"cdn_settings_unavailable","code":"cdn_settings_unavailable"}` when the zone's settings cannot be read.
+- `PATCH .../cdn/settings` — scope `sites:write` (+ edit permission). **Partial** — only the keys you send are written; a body with no recognized keys writes nothing. Returns **`200`** with the refreshed settings (same shape as GET). A key sent as `null` counts as unsent, except the `optimizer_*` keys, where `null` is refused with **422** `invalid_input` (`invalid_optimizer_setting` followed by the key name).
+
+| Param | Type | Notes |
+|-------|------|-------|
+| `blocked_countries` | Array of String | ISO 3166-1 alpha-2 codes, case-insensitive (stored upper-case); `[]` clears the list |
+| `geo_zones` | Object | Booleans keyed `eu`, `us`, `asia`, `sa`, `af`; at least one region must remain on (`no_region_enabled`) |
+| `error_page_whitelabel` | Boolean | Turning it **on** (unbranded error pages) needs a premium package — else `422` `error_page_whitelabel_not_in_plan`; off is always allowed |
+| `error_page_custom_enabled` | Boolean | Enabling it with no saved custom page is refused (`invalid_error_page: blank`) |
+| `error_page_custom_code` | String | HTML, at most 64 KB; scripts, event handlers and embeds are stripped before saving |
+| `optimizer_image_quality`, `optimizer_mobile_image_quality` | Integer | `1`–`100` |
+| `optimizer_desktop_max_width`, `optimizer_mobile_max_width` | Integer | `0`–`5000` (`0` = no limit) |
+| `optimizer_webp`, `optimizer_minify_css`, `optimizer_minify_js`, `optimizer_prerender_html` | Boolean | |
+
+The `optimizer_*` keys exist only on packages that include the Optimizer; sending any (other than turning `optimizer_prerender_html` off) on another package is refused with `422` `optimizer_not_in_plan` and nothing is written. Errors, all `{"error":"<detail>","code":"<code>"}`: `422` **`invalid_input`** (the detail names the field — a bad type or range, an unknown country code, `invalid_geo_zones`, `no_region_enabled`, `invalid_error_page: …`), `422` `optimizer_not_in_plan`, `422` `error_page_whitelabel_not_in_plan`; `409` `cdn_not_active`; `502` upstream failure, and also when a write could not be confirmed on read-back.
+
 ---
 
 ### Sites / Cache
@@ -69,10 +100,10 @@ Async responses: `{ "task_id": 12345, "status": "PENDING", "cache_type": "nginx"
 | Param | Type | Notes |
 |-------|------|-------|
 | `Guid` | String | Omit to create |
-| `ActionType` | Integer | 0–34 (e.g. 0=ForceSSL, 1=Redirect, 2=OriginUrl, 4=BlockRequest, 5=SetResponseHeader, 23=DisableWAF, 28=DisableShield) |
+| `ActionType` | Integer | 0–34 (e.g. 0=ForceSSL, 1=Redirect, 2=OriginUrl, 4=BlockRequest, 5=SetResponseHeader, 23=DisableWAF, 28=DisableShield), **except** six types that are not offered: `15` BypassPermaCache, `17` OriginStorage, `21` RunEdgeScript, `22` OriginMagicContainers, `33` EnableRequestCoalescing, `34` DisableRequestCoalescing. A request using one (as `ActionType` or in `ExtraActions`) is refused with `422` `action_not_offered`; the one exception is updating an existing rule that already uses that same type |
 | `ActionParameter1/2/3` | String | |
 | `TriggerMatchingType` | Integer | How the rule's `Triggers` combine: `0`=MatchAny, `1`=MatchAll, `2`=MatchNone |
-| `Description` | String | |
+| `Description` | String | May not start with `CPRESS -` (reserved; `422` `reserved_description`) |
 | `Enabled` | Boolean | |
 | `OrderIndex` | Integer | |
 | `Triggers` | Array<Object> | Each: `{ Type (0=Url,1=RequestHeader,2=ResponseHeader,3=UrlExtension,4=CountryCode,5=RemoteIP,6=UrlQueryString,7=RandomChance,8=StatusCode,9=RequestMethod,10=CookieValue,11=CountryStateCode,12=OriginRetryAttemptCount,13=OriginConnectionError), PatternMatchingType (0=MatchAny,1=MatchAll,2=MatchNone), Parameter1, PatternMatches:[String] }`. The **`Triggers` array holds at most 5 conditions per rule**, and **`PatternMatches` holds up to 5 values** per condition (both Bunny maxima; the per-rule condition cap is validated first). A trigger's `PatternMatchingType` sets how its values combine. |
@@ -84,7 +115,9 @@ Each rule in the `GET` list carries two read-only additions: `ActionTypeLabel` o
 - `DELETE .../edge_rules/:id` — delete. Scope `sites:write` + destroy role. **`204`**.
 - `PATCH .../edge_rules/:id/enabled` — toggle. Body `{ "enabled": false }`. **`200`**.
 
-System-managed rules (Description prefixed `CPRESS -`) are **filtered out of the `GET` list**, so they never appear in a listing. That filter is the *only* protection these REST endpoints apply: **nothing blocks writing them.** A `PATCH` or `DELETE` carrying a system rule's Guid — obtained from anywhere other than this list — goes straight through to Bunny and takes effect. The system-rule write guard exists only on the MCP edge-rule tools, not here. Treat "absent from the list" as the sole signal, and never write a Guid you didn't read from that list.
+System-managed rules (Description prefixed `CPRESS -`) are **filtered out of the `GET` list**, and they cannot be changed through the API either: a `PATCH`, `PATCH .../enabled` or `DELETE` whose Guid is a system rule, or is not a rule on this site's zone at all, answers **`404`** `{"error":"edge rule not found","code":"not_found"}`.
+
+Edge-rule write errors (all through the same responder as the rest of CDN): **`422`** `{"error":"<detail>","code":"invalid_input"}` where the detail is `action_not_offered`, `reserved_description`, `invalid_edge_rule` (`Triggers` or `ExtraActions` not an array of objects, or an `ActionType` that is not an integer) or `invalid_edge_rule_id` (an id that is not letters, digits and hyphens, up to 64 characters). `Triggers` and `ExtraActions` entries are cut down to their documented keys, so read-only fields such as `ActionTypeLabel` and `TypeLabel` are discarded if you echo a rule back. If the zone cannot be read to check the Guid, the write is refused with `502` (`edge_rule_lookup_failed`).
 
 ---
 

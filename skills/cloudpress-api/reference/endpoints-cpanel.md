@@ -47,9 +47,9 @@ another cannot mutate the other's hosting. Failure is **`403`**
 
 | Operation | Required on the owning account |
 |---|---|
-| Order, resize, change password, add/change/remove a domain | A billing role on the owning workspace, or on the workspace that pays for it |
+| Order, resize, add/change/remove a domain | A billing role on the owning workspace, or on the workspace that pays for it |
 | Cancel, purge | Site-lifecycle role (members only — non-member staff excluded) |
-| Create a control-panel session | `can_edit` |
+| Change password, create a control-panel session | `can_edit` |
 
 **One exception — Order.** `POST /api/cpanel_accounts` has no cPanel account to own it
 yet, so its `billing` check falls back to the workspace named by **`X-Auth-Account`**.
@@ -255,8 +255,8 @@ surfaces the same situation as `processing` with a populated
 
 **Codes:** `400` `missing_account` / `unknown_package` / `invalid_term` /
 `invalid_domain` / `product_unavailable` / `no_default_payment_method`; `401`
-`user_required`; `403` `cpanel_not_enabled` / `trial_account` / `not_authorized`; `422`
-`no_price_for_plan` / `domain_not_registered` / `domain_in_use` / `domain_dns_zone_exists` / `domain_registered_elsewhere` /
+`user_required`; `403` `cpanel_not_enabled` / `trial_account` / `not_authorized` / `email_unverified`; `422`
+`no_price_for_plan` / `domain_not_registered` / `domain_in_use` / `domain_dns_zone_exists` / `domain_registered_elsewhere` / `hostname_redirected` /
 `cart_add_failed` / `cart_pay_failed`; `503` `cpanel_unavailable` (cPanel is not configured). Payment refusals use
 the codes listed under *Payment refusals* below.
 
@@ -265,7 +265,7 @@ means it is not registered anywhere; `domain_in_use` means it is already a domai
 a hosting account (the message names the account only when it belongs to your billing
 family); `domain_dns_zone_exists` means the name is not available as the main domain of
 a new account — choose a different domain; `domain_registered_elsewhere` means the name is
-registered by a workspace outside your billing family (nothing is charged).
+registered by a workspace outside your billing family (nothing is charged); `hostname_redirected` means a domain redirect (any workspace's) uses `domain` or its `www` name — delete the redirect first (nothing is charged).
 
 The `400` `no_default_payment_method` body carries a third key, **`remediation`**,
 alongside the usual `errors` and `code` — a human-readable string naming the fix
@@ -291,6 +291,10 @@ blocked refusals, in [Payment lanes and refusal codes](endpoints-orders.md#payme
 |---|---|---|
 | `billing_details_incomplete` | `400` | The billing account's billing contact lacks address, city or country. |
 | `billing_permission_required` | `403` | The workspace must have this placed by a user who manages billing on its billing account. |
+| `email_unverified` | `403` | The acting user's email address is not verified; verify it, then retry. A credential with no user is not refused. |
+| `prices_changed` | `422` | A price moved since the cart was built; nothing was charged. Repeat the request to pay the new price. |
+| `resize_cart_mixed` | `422` | A resize cart that also holds other products; nothing was charged. |
+| `reprice_failed` | `422` | The plan change could not be re-priced; nothing was charged. |
 | `outstanding_balance_exceeded` | `422` | Open invoices exceed the workspace's limit. |
 | `in_flight_limit_exceeded` | `422` | Orders already in flight exceed the limit. |
 | `recent_dispute` | `422` | A recent payment dispute blocks the order. |
@@ -306,7 +310,7 @@ blocked refusals, in [Payment lanes and refusal codes](endpoints-orders.md#payme
 | `postpay_contact_support` | `422` | Only support can clear this. |
 | `postpay_payment_in_progress` | `422` | An earlier payment is still settling, or the payment method could not be checked — retry in a few minutes. |
 | `postpay_add_payment_method` | `422` | The paying account has no saved payment method (resize). |
-| `cart_pay_failed` | `422` | The submission failed; nothing was written. |
+| `cart_pay_failed` | `422` | The submission failed for another reason; nothing was written. |
 
 #### PATCH /api/cpanel_accounts/:username — resize. Returns **`202`**.
 
@@ -326,7 +330,7 @@ account cannot be resized.
 
 **Codes:** as `POST` for `400` `missing_account` / `unknown_package` /
 `product_unavailable` / `no_default_payment_method`, `401` `user_required`, `403`
-`cpanel_not_enabled` / `trial_account` / `not_authorized`, `422` `no_price_for_plan` /
+`cpanel_not_enabled` / `trial_account` / `not_authorized` / `email_unverified`, `422` `no_price_for_plan` /
 `cart_add_failed` / `cart_pay_failed`, `503` `cpanel_unavailable`. Plus:
 
 | Code | Status | Meaning |
@@ -372,7 +376,7 @@ one mistaken call can never destroy a live account.
 ### cPanel Accounts / Password
 
 `PATCH /api/cpanel_accounts/:cpanel_account_username/password` — set the account's
-own control-panel password. **OAuth-blocked**; needs `billing`. Returns **`200`**.
+own control-panel password. **OAuth-blocked**; needs edit access on the owning workspace, the same as [creating a session](#cpanel-accounts--session) (a billing role is not required). Returns **`200`**.
 
 Note the nested path segment is `:cpanel_account_username`, not `:username`.
 
@@ -554,7 +558,7 @@ connect method and the hosting server, so do not rely on it never or always occu
 `trial_account` / `not_authorized` / `pending_deletion`; `404` `account_not_found`;
 `422` `invalid_domain_type` / `domain_blank` / `invalid_hostname` / `label_blank` /
 `invalid_label` / `rootdomain_blank` / `invalid_parent_domain` / `domain_not_eligible` /
-`addon_domain_limit_reached` / `alias_domain_limit_reached` / `domain_create_failed` /
+`hostname_redirected` / `addon_domain_limit_reached` / `alias_domain_limit_reached` / `domain_create_failed` /
 `domain_already_on_account` / `domain_on_other_own_account` / `invalid_connect_method` /
 `conflicts_found` / `main_domain_temporary`; `503` `cpanel_unavailable`.
 
@@ -566,7 +570,7 @@ until its main domain is set in the dashboard; there is no API for that step.
 client probe how any domain is known on the platform. `domain_already_on_account` means
 the domain is already on this account; `domain_on_other_own_account` means it is on
 another of this workspace's cPanel accounts — the body carries **`holder_username`**
-naming it; remove it there first.
+naming it; remove it there first. `hostname_redirected` means a redirect (any workspace's) uses the domain or its `www` name; delete the redirect first.
 
 #### PATCH .../domains/:id (or PUT) — change a document root. Returns **`200`**.
 

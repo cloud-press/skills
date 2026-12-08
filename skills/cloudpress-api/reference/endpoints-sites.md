@@ -8,6 +8,8 @@
 
 **Base route:** `/api/sites` — scopes `sites:read` / `sites:write`.
 
+A site whose workspace has been **suspended** by staff is left out of the list for a credential without an `X-Auth-Account` header; naming it by id (this route and every nested site route) answers **`403`** `{"errors":["This workspace is suspended."],"code":"workspace_suspended"}`.
+
 A soft-deleted ("pending delete") site behaves differently on nearly every endpoint in
 this file — read [Pending-delete lock](#pending-delete-lock) before using any of them.
 
@@ -72,7 +74,7 @@ fields missing (not null: *absent*) for a pending-delete site.
 |---|---|
 | `php_version` | Key always present; the value is `null` when the running container's variant cannot be read. |
 | `sftp_base_path` | `/home/sftpuser/apps/<service>/wordpress`, where `<service>` is the site's container-service name — or `null` when the service cannot be resolved. **Read it from the response; do not construct it.** |
-| `ssh` | Key always present. When the site has no SFTP credentials the value is an **empty object `{}`** — not `null`, not absent. |
+| `ssh` | Key always present. When the site has no SFTP credentials the value is an **empty object `{}`** — not `null`, not absent. `ssh.password` is returned **only to a user with edit permission on the site**; for anyone else the object carries `ipaddr`, `username` and `port` and the `password` key is **absent** (the same rule applies to the site's `ssh` block on an order). |
 | `ssh_status` | `available`, `unavailable` or `none`. `unavailable`: the credentials could not be read just now (transient — retry). `none`: the site has no SSH/SFTP access configured. `ssh` is `{}` unless this is `available`. To rotate the password see [SSH regeneration](#sites--ssh-regeneration). |
 | `node_status` | **Per site**: the state of the servers hosting this site, read live (precise, unlike the region rollup in the list). Same shape as the list's. Operations it reports as `refused` answer `409` — see [Node status](#node-status). |
 | `subscription` | `price.amount_cents`, `run_rate` and `annual_run_rate` (money objects `{ cents, currency_iso }`; `run_rate` is deprecated in favor of `annual_run_rate`) are **absent** when the caller has no billing-view rights on the workspace (a site manager, for example); `price.term` and the rest stay. `sites` lists every site on the subscription. |
@@ -103,7 +105,7 @@ Update name and/or change plan.
 { "name": "new-site-name", "plan": "professional" }
 ```
 - **Name-only** rename returns **`202`** (no body); a name validation failure returns **`422`** `{"errors":[...]}`.
-- **Plan change** flows through the cart/billing system and returns the **same cart envelope** as orders (poll the cart) — it does **not** return a `task_id`. The envelope's `poll_url` is an **absolute URL**, not a path: request it as given rather than joining it onto the API base. Constraints/errors: `multi_site_resize_unsupported` (422, single-site accounts only), `subscription_not_proratable` (422), `no_price_for_plan` (422), `cart_pay_failed` (422), unknown/unavailable product — `unknown_product`/`product_unavailable` (400), `no_default_payment_method` (400), billing-settling guard (**422** `billing_settling`).
+- **Plan change** flows through the cart/billing system and returns the **same cart envelope** as orders (poll the cart) — it does **not** return a `task_id`. The envelope's `poll_url` is an **absolute URL**, not a path: request it as given rather than joining it onto the API base. Constraints/errors: `multi_site_resize_unsupported` (422, single-site accounts only), `subscription_not_proratable` (422), `no_price_for_plan` (422), `cart_pay_failed` (422), `email_unverified` (403 — the acting user's email address is not verified; nothing changed), `resize_shared_subscription` (422 — the site shares its subscription with another site; contact support), `resize_in_progress` (422 — another change to this site's package is still being applied or paid; retry later), `site_resize_unavailable` (422 — the site or its package could not be read), `site_resize_failed` (422 — the site's servers could not be moved and it stays on its old package), `node_maintenance` / `node_offline` / `node_unavailable` (**409** — the server hosting the site does not accept a package change now), and the pay-time refusals `prices_changed` / `resize_cart_mixed` / `reprice_failed` (422, see [Payment lanes and refusal codes](endpoints-orders.md#payment-lanes-and-refusal-codes); nothing charged), unknown/unavailable product — `unknown_product`/`product_unavailable` (400), `no_default_payment_method` (400), billing-settling guard (**422** `billing_settling`).
 - **A plan change needs a billing role on the site's own workspace, or on the workspace that pays for it**, not just edit permission (a Site Manager, for example, lacks it). Without it the request is refused **`403`** `{"errors":["Not Authorized"],"code":"not_authorized"}` and nothing is changed — a `name` sent in the same request is **not** applied. A name-only PATCH needs edit permission only.
 - **Payment path is decided per order.** Do not assume a card charge: read `payment` in the `202` envelope (`payment.status`, and for a workspace invoiced by bank transfer `awaiting_bank_transfer` with `payment.method`, `invoice_id`, `invoice_number`, `amount_due_cents`, `currency`, `due_date`, `instructions`), and `billing` when it is present (`billing.mode` `postpay`, `invoice_date`, `entries`).
 - **Further refusal codes** (nothing is written unless stated): `billing_details_incomplete` (400; also returned when the paying workspace is on manual pay and its billing contact is incomplete, with a `remediation` string); `manual_pay` (422 — the paying workspace pays each invoice by hand and this change is due up front, so the API cannot pay it; a change that is invoiced later is accepted); `outstanding_balance_exceeded` (422; adds `outstanding_cents`, `limit_cents`, `currency`), `in_flight_limit_exceeded`, `payer_in_dunning`, `recent_dispute`, `bank_transfer_refused`, `postpay_route_changed` (retry), `postpay_change_refused`, `postpay_failed`, and the four blocked refusals `postpay_pay_open_invoices`, `postpay_contact_support`, `postpay_payment_in_progress`, `postpay_add_payment_method` (all 422; nothing written — see [Payment lanes and refusal codes](endpoints-orders.md#payment-lanes-and-refusal-codes)); `bank_transfer_failed` (422 — the order stopped after an invoice or subscription change was written; **do not retry**, it is left for support to resume); `billing_permission_required` (403 — cannot manage billing on the paying account); `bank_transfer_in_progress` (409 — an earlier order of the same payer is unfinished and held for support); `bank_transfer_busy` and `postpay_busy` (409 — another order of the payer is being placed; retry in a few seconds).
@@ -173,7 +175,7 @@ Three distinct "nothing here" shapes — do not conflate them:
 - **A volume with a backup but no archives** → the key is present with an empty object `{}` (no `id`/`size`/`usage`/`archives`).
 
 #### PATCH .../backups/:id — create backup
-`:id` is the integer volume ID. Returns **`202`**. Unknown volume → `404` `{"errors":["Volume not found"]}`. Refused **`409`** `node_maintenance` / `node_offline` while the site's server cannot take backups (see [Node status](#node-status)).
+`:id` is the integer volume ID. Returns **`202`**. Unknown volume → `404` `{"errors":["Volume not found"]}`. Refused **`409`** `node_maintenance` / `node_offline` while the site's server cannot take backups (see [Node status](#node-status)). Also: **`422`** `invalid_name` (the name is over 100 characters or contains `<` or `>`), **`409`** `backup_in_progress` (a backup of this site is already queued or running), **`429`** `rate_limited` (the site's daily backup cap is reached); all carry `{"errors":[...],"code":"..."}`.
 ```json
 { "name": "Before plugin update" }
 ```
@@ -314,6 +316,8 @@ them and proceed.
 
 **Re-adding a hostname this site already has** with `provision_method` `dns` switches a CNAME-connected domain to our nameservers in place, instead of returning it unchanged; the response is the DNS shape above. That switch can also fail with these `422` codes: `owned_elsewhere` (the domain is registered to another customer), `hosted_elsewhere` (its DNS zone lives in another workspace), `zone_foreign` (the zone is outside the billing family), `missing_node_ip` (the site has no address to point records at), `provisioning_in_progress` (the domain is still being set up), `site_unavailable` (the site is being deleted), `invalid_domain` (the hostname has no registrable root), and `zone_create_failed` / `replace_failed` / `record_write_failed` / `switch_failed` (a DNS write failed; safe to retry). `conflicts_found` and `replace_records` apply to the switch as well.
 
+**A proven move from another workspace** answers **`202`** `{ "code": "takeover_queued", "hostname": "example.com", "task_id": 123 }` — and **no `id`** — instead of the shapes above. The domain is attached once the move finishes: poll the task, then list the site's domains. Before it queues the move, the same checks as an ordinary connect run, so it can also answer `conflicts_found`.
+
 **Error codes:**
 
 | Code | Status | Meaning |
@@ -321,6 +325,11 @@ them and proceed.
 | `domain_blank` | `400` | No `domain` supplied. |
 | `conflicts_found` | `422` | A `dns` connect hit existing records in the zone. The body carries a `conflicts` array describing them — retry with `replace_records: true` to replace them, or resolve them yourself first. |
 | `hostname_in_use` | `422` | The hostname is already attached to a different site **anywhere in the billing family** — not just in the workspace you are calling with. The blocking site may therefore be one this token cannot see, including a pending-delete site still holding the hostname. |
+| `hostname_redirected` | `422` | A domain redirect in this billing family holds exactly this hostname. Delete the redirect in the dashboard first. |
+| `hostname_held_elsewhere` | `409` | The hostname is connected to a site, or used by a redirect, in **another** billing family. The body carries `verification: { "txt_name", "txt_value", "cname_target" }` — publish the TXT record (or, for a CDN site, a CNAME to `cname_target`) and retry; a retry that proves control moves the domain here (a redirect there is removed and the domain attached at once). Nothing about the current holder is revealed. |
+| `takeover_in_progress` | `409` | A move of this domain is already running. Retry in a minute. |
+| `takeover_needs_support` | `409` | The other workspace registered the domain with CloudPress or hosts its DNS zone here; support has to move it. |
+| `takeover_failed` | `422` | A proven move could not remove the domain from the other workspace; it stays there. Retry later. |
 | `removal_in_progress` | `422` | This site's copy of the domain is still being removed. Retry once it is gone. |
 | `invalid_domain` | `422` | Validation or ownership rejection. Also the answer for a `dns` request against a root that a **different** customer holds a registration for, which is refused so a zone name cannot be claimed out from under them. |
 
@@ -487,7 +496,7 @@ missing value is `null`, never an absent key.
     },
     "suspension": {
       "suspended": false, "abuse": false, "system": false,
-      "reason": null, "suspended_at": null,
+      "reason": null, "kind": null, "suspended_at": null,
       "can_self_unsuspend": false, "remaining_self_unsuspends": 2
     },
     "created_at": "...", "updated_at": "..."
@@ -513,6 +522,7 @@ missing value is `null`, never an absent key.
 | `suspension.suspended` | Boolean | Outbound mail is currently held. |
 | `suspension.abuse` / `suspension.system` | Boolean | Which kind of hold. `system` is a platform billing/lifecycle hold — `reason` is `Payment overdue` or `Site deleted`; `abuse` is anything else. Both are `false` when not suspended. |
 | `suspension.reason` | String \| `null` | Human-readable hold reason. |
+| `suspension.kind` | String \| `null` | Machine-readable cause of a hold: `complaint`, `bounces`, `other`, `dunning` or `deletion`; `null` when not suspended. Branch on this rather than parsing `reason`. |
 | `suspension.suspended_at` | String (ISO 8601) \| `null` | |
 | `suspension.can_self_unsuspend` | Boolean | Whether `DELETE .../mail/suspension` would be accepted right now. **Check this before calling it** — see that endpoint for the four cases that make it `false`. |
 | `suspension.remaining_self_unsuspends` | Integer | Self-lifts left in the current 30-day allowance window: `2` once the window has lapsed, otherwise `2` minus the number used, clamped to `0..2`. |

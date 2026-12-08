@@ -8,7 +8,7 @@ Everything here is nested under **`/api/mailspace/:mailspace_id/…`**, where
 `:mailspace_id` is the mailspace **guid** (a UUID). `X-Auth-Account` is **not**
 required on these routes — an account-scoped credential resolves the mailspaces on
 that account, and a user/session/OAuth credential sent without the header resolves the
-mailspaces its user can reach. The examples below send it anyway.
+mailspaces its user can reach (those of a suspended workspace are left out and answer `404`). The examples below send it anyway.
 
 **Every endpoint in this file inherits the same seven gates, evaluated in this order.**
 They are not repeated per endpoint; only endpoint-specific codes are listed below each
@@ -17,8 +17,10 @@ one.
 1. **503** `stalwart_unavailable` — the mail server is not configured.
 2. **404**, **empty body** — the mailspace guid is unknown *or* not reachable by this
    credential. Deliberately indistinguishable.
-3. **403** `not_authorized` — decided on the **HTTP verb**: `GET` and `HEAD` always
-   pass; anything else needs edit permission on the mailspace's own workspace.
+3. **403** `not_authorized` — decided on the **HTTP verb**: `GET` and `HEAD` pass;
+   anything else needs edit permission on the mailspace's own workspace. The one
+   exception is [Archived Items](#archived-items-deleted-mail): reading them
+   (`index`, `show`, `download`) needs edit permission too.
 4. **503** `mailspace_server_mismatch` — the mailspace cannot currently be reached on
    the mail platform (`"This Mailspace account is temporarily unavailable. Please
    contact support."`). **Not verb-gated: reads are refused too**, and retrying does
@@ -129,10 +131,6 @@ returned alongside the 503: the response is the error envelope and nothing else,
 though `pending` comes from local state and is still knowable. Retry rather than treating
 the mailspace as empty.
 
-**Ceiling: the mail server is asked for at most 500 accounts.** A mailspace holding
-more than that cannot reach the remainder, and `q` filters the already-capped set in
-memory rather than narrowing the query.
-
 Mailboxes already hard-deleted whose mail the server is still holding are **deliberately
 not** in this response — see [Purged Mailboxes](#purged-mailboxes). That bucket's own read
 is skipped entirely here rather than computed and discarded, so a failure to read it can
@@ -170,7 +168,8 @@ the mail server still reads as taken.
 **Advisory only.** `available: null` is neither taken nor free — any failure reading the
 mail server collapses to it, and there is no error code. **Never branch on
 `!available`**, and treat a `true` as a hint, not a reservation: the create is the
-authority.
+authority. The lookup covers at most the first 500 accounts and groups and the first 500
+mailing lists, so in a larger mailspace a taken address can read as free.
 
 **Codes:** **400** `invalid_address`.
 
@@ -308,10 +307,14 @@ differs per field, and two of them are traps:
 
 `status: "pending_deletion"` is **refused** (**422** `update_failed`) **only when the
 mailbox is not already pending deletion** — scheduling a deletion goes through `DELETE`,
-which suspends the mailbox upstream and starts the retention clock together. Re-sending
-the value against an already-scheduled mailbox is **accepted** (**200**) and changes
-nothing, so echoing a mailbox's own `status` back on `PATCH` is safe. Any other
-unrecognized status is refused with **422** `update_failed`.
+which suspends the mailbox upstream and starts the retention clock together. Sending the
+value to a mailbox that is already pending deletion is accepted (**200**) but **clears its
+scheduled deletion date**, so do not echo a pending mailbox's own `status` back on `PATCH`.
+Any other unrecognized status is refused with **422** `update_failed`.
+
+**`status: "suspended"` on a `pending_deletion` mailbox** is accepted: it clears the
+scheduled deletion date and leaves the mailbox suspended. `POST .../restore` or
+`status: "active"` are the ways to bring it back into use.
 
 **`status: "active"` on a `pending_deletion` mailbox is a second restore path.** It
 reactivates the mailbox upstream and clears `scheduled_deletion_at`, and it is subject
@@ -371,9 +374,10 @@ catch-alls could not be checked; nothing was changed, retry).
 
 #### POST /api/mailspace/:mailspace_id/mailboxes/:id/restore — undo a scheduled deletion
 
-Reactivates the mailbox upstream and clears the deletion date. Idempotent on an
-already-active mailbox. Response is the same shape as `DELETE`, with `status: "active"`
-and both date fields `null`.
+Reactivates the mailbox upstream and clears the deletion date. On a mailbox that is not
+pending deletion it succeeds without changing anything, and the response carries the
+mailbox's real status. Response is the same shape as `DELETE`, with `status: "active"`
+and both date fields `null` after a restore.
 
 Refused with **422** `restore_failed` when the package's mailbox limit no longer has
 room — the limit counts only live mailboxes, so a downgrade performed while mailboxes
@@ -386,7 +390,10 @@ were parked in the grace window blocks the restore. Resize up first.
 **Irreversible.** This expedites the mail server's erase instead of leaving the mailbox
 recoverable for the rest of the retention window, so it is also the route to freeing
 storage and mailbox count before a downgrade — a soft-deleted mailbox still counts
-against the package's mailbox limit; a force-deleted one does not.
+against a package downgrade check (a restore, by contrast, counts only live mailboxes);
+a force-deleted one counts against neither. A `200` does not guarantee the erase was
+expedited: if the mail server cannot do it right then, the mail stays recoverable (see
+Purged Mailboxes).
 
 **Precondition: the mailbox must already be `pending_deletion`.** Call `DELETE` on it
 first. A live mailbox is refused with **409** `not_pending_deletion`, so no single call
@@ -578,7 +585,7 @@ between your read and your write is caught too.
 | `name` | String | Always a String; `""` for a rule written elsewhere with no name. |
 | `display_name` | String | `name`, or the literal `"Untitled rule"` when it is blank. |
 | `enabled` | Boolean | A disabled rule keeps its place and settings but emits nothing. |
-| `match_type` | String | `all` (every condition must match) or `any` (one is enough). |
+| `match_type` | String | `all` (every condition must match), `any` (one is enough) or `always` (the rule applies to every message and has no conditions). |
 | `stop_processing` | Boolean | Skip the rules below this one when it matches. Distinct from the `stop` action. |
 | `editable` | Boolean | `false` when the rule uses filtering this API does not write. Such a rule can still be toggled, moved or deleted; `PATCH` refuses it with **409** `rule_not_editable`. |
 | `conditions[].field` | String | See the vocabulary below. |
@@ -590,8 +597,8 @@ between your read and your write is caught too.
 
 **Condition vocabulary.** Fields accepted on a write: `from`, `to`, `cc`, `subject`,
 `header`, `body`, `size`, `attachment`. Anything else is **400** `invalid_rule`. Only
-`from`, `to`, `cc`, `subject` and `body` are **writable** — a rule using `header`, `size`
-or `attachment` round-trips and can be toggled, moved or deleted. **Two different codes
+`from`, `to`, `cc`, `subject`, `body` and `header` are **writable** (`header` needs a valid
+`header_name`, else **422** `invalid_rule`) — a rule using `size` or `attachment` round-trips and can be toggled, moved or deleted. **Two different codes
 refuse a write, and which one you get depends on where the non-editable field is.**
 Submitting one on create, or on an update of an otherwise editable rule, is **422**
 `unsupported_rule`. Updating a rule that is *already stored* with a non-editable field is
@@ -615,10 +622,12 @@ way the three read-only fields are. Of the writable ones, `move` needs a folder 
 `forward` needs a value that parses as an email address; `mark_read`, `star` and
 `discard` take none.
 
-**Forwarding limits on a rule.** The mail server performs **one redirect per message** and
-silently drops a surplus one at runtime, so a write is refused rather than saved as a
-rule that quietly loses mail. A rule that has **both** a `forward` and a `discard` action,
-or **more than one** `forward` action, is **422** `invalid_rule`. The check judges the
+**Forwarding limits on a rule.** The mail server performs a limited number of redirects
+per message (`redirect_budget.max_redirects` on the rules list; **1** unless the server
+allows more) and silently drops a surplus one at runtime, so a write is refused rather
+than saved as a rule that quietly loses mail. A rule that has **both** a `forward` and a
+`discard` action, or **more `forward` actions than `max_redirects` allows** (so more than
+one on a default server), is **422** `invalid_rule`. The check judges the
 rule as it would be stored, so a `PATCH` that only renames a rule already stored with such
 a combination (written by another mail client) is refused too, until the offending action
 is removed. A rule that forwards to this mailbox's own address or alias (a `+tag` form
@@ -632,8 +641,20 @@ move or delete is never blocked by a pre-existing loop.
 ```json
 { "mailbox": { "id": "<guid>", "email": "sales@example.com" },
   "mail_rules": [ { "id": "8f14…", "…": "…" } ],
-  "unmanaged": false }
+  "unmanaged": false,
+  "mode": "visual", "code": null,
+  "redirect_budget": { "max_redirects": 1, "max_out_messages": 3, "forwarder_cap": 1, "warnings": [] } }
 ```
+
+`mode` is `visual` or `code` (see [Mail rules code mode](#mail-rules-code-mode)); `code` is
+the mailbox's own Sieve in code mode and `null` otherwise, and in code mode `mail_rules`
+is empty. `redirect_budget` describes how many messages the mailbox's forwarding, rules
+and out-of-office may send for one incoming message: `max_redirects` (redirects per
+message), `max_out_messages` (all outgoing messages per message, including rejects and
+the out-of-office reply), `forwarder_cap` (most addresses a forwarding may hold) and
+`warnings`, each `{ key, count, limit }` with `key` one of `forwarder_exhausts_budget`,
+`over_budget`, `out_messages` or `unreachable_rules_below`. Warnings are advisory; they
+never refuse a request.
 
 Costs one script fetch plus a blob download on the mail server.
 
@@ -648,9 +669,9 @@ Appended to the **end** of the list, so it evaluates after every existing rule.
 |-------|------|----------|-------|
 | `name` | String | Yes | Blank → **422** `invalid_rule`. Max 200 characters. |
 | `enabled` | Boolean | No | Default `true`. |
-| `match_type` | String | No | `all` (default) or `any`. **An unrecognized value is silently coerced to `all`**, not rejected. |
+| `match_type` | String | No | `all` (default), `any` or `always`. `always` requires `conditions: []`; `all` and `any` need at least one condition. **An unrecognized value is silently coerced to `all`**, not rejected. |
 | `stop_processing` | Boolean | No | Default `false`. |
-| `conditions` | `Array<Object>` | Yes in practice | `{field, comparator, values, header_name}`; `values` may be sent as a single `value` String instead. An empty list → **422** `invalid_rule`. |
+| `conditions` | `Array<Object>` | Yes unless `match_type` is `always` | `{field, comparator, values, header_name}`; `values` may be sent as a single `value` String instead. An empty list → **422** `invalid_rule`, except with `always`, where any condition is the error. |
 | `actions` | `Array<Object>` | Yes in practice | `{type, value}`. An empty list → **422** `invalid_rule`. |
 
 Keys other than these six are dropped, in `conditions` and `actions` elements too.
@@ -665,7 +686,7 @@ than saved.
 ```
 
 **Codes:** **400** `invalid_rule` (unknown condition field or action type); **404**
-`unknown_mailbox`; **409** `script_unmanaged`; **422** `invalid_rule` /
+`unknown_mailbox`; **409** `script_unmanaged` / `code_mode`; **422** `invalid_rule` /
 `unsupported_rule` / `forwarding_loop` / `mail_rules_unavailable` / `save_failed`.
 
 The two spellings of `invalid_rule` are deliberate: **400** means the request used a
@@ -694,7 +715,7 @@ Response and codes as `POST` (status **200**), plus **404** `unknown_rule` and *
 
 Works on a rule that is not `editable`.
 
-**Codes:** **404** `unknown_mailbox` / `unknown_rule`; **409** `script_unmanaged`;
+**Codes:** **404** `unknown_mailbox` / `unknown_rule`; **409** `script_unmanaged` / `code_mode`;
 **422** `mail_rules_unavailable` / `save_failed`.
 
 #### PATCH .../mail_rules/:rule_id/toggle — enable or disable a rule
@@ -707,8 +728,8 @@ Works on a rule that is not `editable` — turning a rule off does not touch wha
 matches. Response is the `PATCH` shape. Enabling a rule that forwards back to this
 mailbox is **422** `forwarding_loop`; turning one off never is.
 
-**Codes:** **404** `unknown_mailbox` / `unknown_rule`; **409** `script_unmanaged`;
-**422** `forwarding_loop` / `mail_rules_unavailable` / `save_failed`.
+**Codes:** **404** `unknown_mailbox` / `unknown_rule`; **409** `script_unmanaged` / `code_mode`;
+**422** `invalid_rule` (a stored rule already over the forward limit) / `forwarding_loop` / `mail_rules_unavailable` / `save_failed`.
 
 #### PATCH .../mail_rules/:rule_id/move — reorder one place
 
@@ -721,7 +742,7 @@ Moves the rule exactly one position. Moving the first rule up, or the last one d
 `mail_rules` for the new order.
 
 **Codes:** **400** `invalid_direction`; **404** `unknown_mailbox` / `unknown_rule`;
-**409** `script_unmanaged`; **422** `invalid_move` / `mail_rules_unavailable` /
+**409** `script_unmanaged` / `code_mode`; **422** `invalid_move` / `mail_rules_unavailable` /
 `save_failed`.
 
 #### POST .../mail_rules/adopt — take over a foreign script
@@ -738,11 +759,59 @@ Takes no body parameters.
 { "adopted": true, "mail_rules": [ "…" ], "unmanaged": false }
 ```
 
-**Codes:** **404** `unknown_mailbox`; **422** `mail_rules_unavailable` / `save_failed`.
+**Codes:** **404** `unknown_mailbox`; **409** `code_mode`; **422** `mail_rules_unavailable` / `save_failed`.
 There is no `script_unmanaged` here — an unmanaged script is the precondition, not a
 refusal.
 
 ---
+
+#### Mail rules code mode
+
+A mailbox's filter rules can instead be hand-written Sieve. **While a mailbox is in code
+mode every rule write — create, `PATCH`, delete, `toggle`, `move` and `adopt` — answers
+`409` `code_mode`**; the rules list shows `mode: "code"` and an empty `mail_rules`. The
+out-of-office reply and forwarding keep working through their own endpoints.
+
+**Route:** `/api/mailspace/:mailspace_id/mailboxes/:mailbox_id/mail_rules/code`. Scopes:
+`mailspace:read` for `GET`, `mailspace:write` for `PUT`, `PATCH` and `DELETE`.
+
+```json
+{ "mailbox": { "id": "<guid>", "email": "sales@example.com" },
+  "mode": "code", "code": "require [\"fileinto\"];\n…",
+  "saved_rules": [ { "id": "8f14…", "…": "…" } ], "saved_rules_count": 1,
+  "redirect_targets": ["a@example.com"],
+  "redirect_budget": { "max_redirects": 1, "max_out_messages": 3, "forwarder_cap": 1, "warnings": [] },
+  "unmanaged": false }
+```
+
+`mode` is `visual` or `code`; `code` is `null` in visual mode. `saved_rules` are the rule-builder
+rules from before the switch (empty outside code mode); `DELETE` restores them.
+`redirect_targets` lists the literal `redirect` addresses in the code, in order.
+
+- **`GET`** returns the shape above (`200`).
+- **`PUT` / `PATCH`** (identical) take `code` (String, required) and `adopt` (Boolean,
+  default `false`) and return the shape above (`200`). Entering code mode from the rule
+  builder moves the current rules into `saved_rules`. On a mailbox whose script was written
+  outside CloudPress, the write is refused with `409` `script_unmanaged` unless `adopt: true`
+  is sent, which takes the script over as code (its out-of-office reply and forwarding are
+  cleared). `adopt: true` on a mailbox already in code mode is `409` `code_mode`. Blank or
+  comment-only code is `422` `invalid_code`.
+- **`DELETE`** returns to the rule builder and restores `saved_rules` (`200`, `mode: "visual"`).
+  When the code differs from the saved rules, leaving discards it, so send `discard: true`
+  or get `409` `code_differs`.
+
+The code is checked before it is saved. `include`, `vacation`, `notify` and any `redirect`
+whose target is not a literal address are refused, as is code that needs `variables` or
+`encoded-character` support while the out-of-office reply contains `${`. The whole saved script (your code plus
+the managed blocks) may be at most 100 KB, else `422` `too_large`.
+
+**Codes:** **400** `code_blank` (`code` missing or not a string); **403** `not_authorized` /
+`mailspace_suspended` / `pending_delete`; **404** `unknown_mailbox`; **409**
+`not_provisioned` / `mailbox_not_provisioned` / `script_unmanaged` / `code_mode` /
+`not_code_mode` (`DELETE` on a mailbox not in code mode) / `code_differs`; **422**
+`invalid_code` (the body also carries `errors`) / `too_large` / `forwarding_loop` /
+`invalid_rule` / `save_failed`; **503** `mail_rule_code_unavailable` (the script could not
+be read or written) / `stalwart_unavailable`.
 
 ### Vacation Responses
 
@@ -792,7 +861,7 @@ the two dates are `null`. Do not read those `false` values as "no reply"; they m
 This response carries **no `unmanaged` key** — only the three per-mailbox actions do.
 
 **Codes:** none beyond the inherited gates. Note that `not_authorized` cannot occur on
-this or any other `GET` here.
+this or any other `GET` here, except the archived-item reads.
 
 #### GET .../vacation_responses/:mailbox_id — one reply, read live
 
@@ -841,7 +910,9 @@ re-supplied from what is stored before the write — which is what makes
 Response is the `show` shape, status **200**.
 
 **Codes:** **400** `invalid_date`; **404** `unknown_mailbox`; **409**
-`script_unmanaged`; **422** `vacation_body_required` / `mail_rules_unavailable` /
+`script_unmanaged`; **422** `vacation_body_required` / `code_expansion` (the mailbox's
+own Sieve code needs `variables` or `encoded-character` support and the reply contains
+`${`; remove the `${` or change the code) / `mail_rules_unavailable` /
 `save_failed`.
 
 ```bash
@@ -868,8 +939,10 @@ false`, and `subject` / `text_body` / `html_body` / `from_date` / `to_date` all 
 
 **Base route:** `/api/mailspace/:mailspace_id/forwardings`, keyed by **`:mailbox_id`** —
 the **mailbox guid**, not an id of its own (the route is *not* nested under `mailboxes`).
-One forwarding per mailbox: every message the mailbox receives is sent on to one other
-address.
+One forwarding per mailbox: every message the mailbox receives is sent on to one or more
+other addresses. How many is limited by the mail server (`max_addresses`, at most 5, and
+as low as 1): read `max_addresses` before sending a list, and expect **422**
+`too_many_addresses` above it.
 
 Forwarding is a **third block in the same script** as the mailbox's filter rules and its
 out-of-office reply — it cannot be a filter rule, because a rule needs a condition and
@@ -884,11 +957,16 @@ separate adopt here. Writes on one mailbox are serialized server-side.
 A mailbox that is `pending_deletion` is not addressable by `show`, `update` or `destroy`
 (**404** `unknown_mailbox`), and is omitted from the index.
 
-**One redirect per message.** The forwarding block runs *before* the mailbox's rules, and
-the mail server performs a single redirect per message. A rule on the same mailbox that
-carries a `forward` action therefore **silently stops taking effect while forwarding is
-enabled**. That is reported, not refused: `rule_forward_addresses` on the other three
-actions names the affected addresses so a client can warn.
+**Redirects per message are limited.** The forwarding block runs *before* the mailbox's
+rules, and the mail server performs a limited number of redirects per message
+(`redirect_budget.max_redirects` on the [rules list](#mailbox-mail-rules); 1 unless the
+server allows more). The forwarding's addresses and the `forward` actions of the mailbox's
+enabled rules share that allowance: every redirect still happens until the total exceeds
+it, and only the excess is silently dropped. That is reported, not refused: the
+`redirect_budget` warnings `forwarder_exhausts_budget` (the forwarding alone uses the whole
+allowance, so rule forwards are dropped) and `over_budget`, and `rule_forward_addresses` on
+the per-mailbox actions, which names the addresses the mailbox's enabled rules forward to
+so a client can warn.
 
 #### GET .../forwardings — forwarding state for every mailbox
 
@@ -901,7 +979,8 @@ elsewhere. Ordered by `email`. Mailboxes pending deletion are omitted.
 { "forwardings": [
     { "mailbox_id": "<guid>", "email": "sales@example.com", "synced": true,
       "configured": true, "enabled": true,
-      "address": "elsewhere@example.com", "keep_copy": true } ] }
+      "address": "elsewhere@example.com", "addresses": ["elsewhere@example.com"],
+      "max_addresses": 1, "keep_copy": true } ] }
 ```
 
 | Field | Type | Notes |
@@ -911,11 +990,13 @@ elsewhere. Ordered by `email`. Mailboxes pending deletion are omitted.
 | `synced` | Boolean | `false` when this mailbox has no cached summary yet (its script has not been read or written since forwarding shipped). |
 | `configured` | Boolean | A forwarding address is stored. |
 | `enabled` | Boolean | Mail is actually sent on. Separate from `configured` because an address can be stored with forwarding switched off. |
-| `address` | String / null | The destination. |
+| `address` | String / null | The first destination. |
+| `addresses` | `Array<String>` / null | Every destination. **`null` on a `synced: false` row**, like the other unknown fields. |
+| `max_addresses` | Integer / null | The most addresses a forwarding may hold: the lower of 5 and the mail server's redirect limit. On the index it comes from cached server limits and is `null` when they are not cached yet. |
 | `keep_copy` | Boolean | `true`: the message also stays in this mailbox. `false`: mail passes straight through — nothing is stored in the mailbox and its filter rules do not run. |
 
 **On a `synced: false` row, `configured`, `enabled` and `keep_copy` are `false` and
-`address` is `null` — not "no forwarding".** They mean "unknown". `GET` that mailbox's own
+`address` and `addresses` are `null` — not "no forwarding".** They mean "unknown". `GET` that mailbox's own
 forwarding for live state before concluding anything.
 
 This response carries **no `unmanaged` key** — only the three per-mailbox actions do.
@@ -928,15 +1009,16 @@ This response carries **no `unmanaged` key** — only the three per-mailbox acti
 { "forwarding": {
     "mailbox_id": "<guid>", "email": "sales@example.com",
     "configured": true, "enabled": true,
-    "address": "elsewhere@example.com", "keep_copy": true },
+    "address": "elsewhere@example.com", "addresses": ["elsewhere@example.com"],
+    "max_addresses": 1, "keep_copy": true },
   "rule_forward_addresses": [],
   "unmanaged": false }
 ```
 
-`configured: false` with `address: null` means the mailbox forwards nowhere. All keys are
-always present. `rule_forward_addresses` lists the addresses this mailbox's **enabled
-rules** forward to; non-empty while `enabled` is `true` means those rule actions are not
-taking effect. `unmanaged: true` means the script was written outside CloudPress and every
+`configured: false` with `address: null` and `addresses: []` means the mailbox forwards
+nowhere. All keys are always present; here `max_addresses` is the live cap. `rule_forward_addresses` lists the addresses this mailbox's **enabled
+rules** forward to; non-empty while `enabled` is `true` means those rule forwards
+count against the same redirect allowance as the forwarding's addresses. `unmanaged: true` means the script was written outside CloudPress and every
 write answers **409** `script_unmanaged` until adopted.
 
 **Codes:** **404** `unknown_mailbox`; **409** `mailbox_not_provisioned` (the mailbox has
@@ -953,7 +1035,8 @@ Every field is optional; an **omitted** field keeps its stored value.
 | Param | Type | Notes |
 |-------|------|-------|
 | `enabled` | Boolean | Whether mail is actually sent on. Defaults to `true` for a mailbox with no forwarding yet, and to the stored value otherwise. |
-| `address` | String | The one destination; must parse as an email address. `""` removes forwarding entirely (as `DELETE` does). |
+| `address` | String | A single destination; must parse as an email address. `""` removes forwarding entirely (as `DELETE` does). Sent for a mailbox that holds two or more addresses it is refused (`409` `multiple_addresses`). |
+| `addresses` | `Array<String>` | The full destination list (at most `max_addresses`); it **replaces** the stored list. `[]` removes forwarding. Send `addresses` or `address`, not both (**400** `ambiguous_addresses`); a value that is not an array of strings is **400** `invalid_addresses`. |
 | `keep_copy` | Boolean | Whether the message also stays in this mailbox. Defaults to `true` — the choice that cannot lose mail — for a mailbox with none yet, and to the stored value otherwise. |
 
 An omitted field is re-supplied from what is stored before the write, which is what makes
@@ -968,8 +1051,9 @@ address, through a catch-all, or through an alias added later are **not** detect
 
 Response is the `GET` one-mailbox shape, status **200**.
 
-**Codes:** **404** `unknown_mailbox`; **409** `mailbox_not_provisioned` /
-`script_unmanaged`; **422** `invalid_address` / `forwarding_loop` / `save_failed`; **503**
+**Codes:** **400** `ambiguous_addresses` / `invalid_addresses`; **404** `unknown_mailbox`;
+**409** `mailbox_not_provisioned` / `script_unmanaged` / `multiple_addresses`; **422**
+`invalid_address` / `forwarding_loop` / `too_many_addresses` (the body adds `limit`, the cap) / `save_failed`; **503**
 `forwarding_unavailable`.
 
 A change to a mailbox's forwarding that alters its stored address or settings is recorded
@@ -1157,10 +1241,12 @@ Unlicensed is not.
 **Cross-tenant safety is enforced here, and it is why the 404 is generic.** Item ids are
 global handles on the mail server — the transport does not scope them — so every by-id
 action re-resolves the id and checks the item's owning account against **this
-mailspace's own mailboxes**, failing closed. An id belonging to another workspace is
+mailspace's own mailboxes and groups**, failing closed. An id belonging to another workspace is
 **404** `unknown_archived_item`, the same answer an id that never existed gets, and the
 same answer an id that vanished between two reads gets. It is never confirmed as
 foreign.
+
+`index`, `show` and `download` need edit permission on the mailspace's workspace, like the writes: without it they answer **403** `not_authorized`. Mail deleted from a group is listed too, with `owner_type` `group`.
 
 Archived mail belonging to a mailbox that is `pending_deletion` **is** included —
 those mailboxes still exist upstream and their deleted mail is still restorable.
@@ -1172,7 +1258,7 @@ those mailboxes still exist upstream and their deleted mail is still restorable.
   "subject": "Invoice 4471", "from": "billing@example.com", "size": 18422,
   "received_at": "2026-08-10T07:14:00Z", "archived_at": "2026-08-12T09:00:00Z",
   "archived_until": "2026-09-11T09:00:00Z",
-  "mailbox_email": "sales@example.com", "mailbox_id": "<guid>" }
+  "owner_type": "mailbox", "mailbox_email": "sales@example.com", "mailbox_id": "<guid>", "group_id": null }
 ```
 
 | Field | Type | Notes |
@@ -1186,8 +1272,10 @@ those mailboxes still exist upstream and their deleted mail is still restorable.
 | `received_at` | String (ISO 8601) / null | |
 | `archived_at` | String (ISO 8601) / null | |
 | `archived_until` | String (ISO 8601) / null | The permanent-deletion deadline. **Server-wide retention, not per item — it cannot be extended or shortened through this API.** |
-| `mailbox_email` | String / null | The mailbox the message was deleted from. |
-| `mailbox_id` | String (UUID) / null | That mailbox's guid. |
+| `owner_type` | String | `mailbox` or `group`: whose mail it was. |
+| `mailbox_email` | String / null | The mailbox the message was deleted from; for a group item, the group's address. |
+| `mailbox_id` | String (UUID) / null | That mailbox's guid; `null` for a group item. |
+| `group_id` | String / null | The group's id for a group item; `null` for a mailbox item. |
 
 The message body, the item's blob handle and its owning account id are **not** emitted.
 The message itself comes back from `download`.
@@ -1197,7 +1285,7 @@ The message itself comes back from `download`.
 **Newest-archived first**, ordered server-side (the mail server rejects sorting on that
 field, so it is done after the fetch; an unparseable timestamp sorts last).
 
-Queried per mailbox and filtered to this mailspace's own mailboxes, so it cannot surface
+Queried per mailbox and group and filtered to this mailspace's own, so it cannot surface
 another tenant's archive. One JMAP round trip per 8 mailboxes.
 
 **Two ways this list is quietly incomplete.** Both matter if you reconcile against it:
@@ -1224,7 +1312,7 @@ another tenant's archive. One JMAP round trip per 8 mailboxes.
 
 The same fields as the index. **The message body is not here** — use `download`.
 
-**Codes:** **404** `unknown_archived_item`; **503** `archived_item_lookup_unavailable`
+**Codes:** **403** `not_authorized` (reading deleted mail needs edit permission); **404** `unknown_archived_item`; **503** `archived_item_lookup_unavailable`
 (the ownership lookup could not be performed, so the item is neither confirmed nor
 denied — retriable, and it must not be read as the item being gone).
 

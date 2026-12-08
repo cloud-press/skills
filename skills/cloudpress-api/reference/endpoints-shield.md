@@ -29,7 +29,7 @@
 - `POST /api/sites/:site_id/shield` — activate (creates the zone). **`201`**.
   - No pull zone on the site → **`409 {"error":"shield_not_active"}`**. There is no `cdn_not_active` anywhere in the Shield path; a client branching on that literal never matches. The absence of a CDN pull zone surfaces here as `shield_not_active`, the same literal you get for "zone not provisioned".
   - Zone **already active** → **`502 {"error":"Shield Zone already exists"}`**, not a `409` and not a `2xx`. Activation is not idempotent: re-POSTing a live zone is an error, and a `502` here does not mean the upstream is unhealthy. A zone you deactivated with `DELETE` still exists, so it returns this same `502`; turn it back on with `PATCH` (`waf_enabled`, `ddos_sensitivity`).
-- `PATCH /api/sites/:site_id/shield` — update. Params (all optional): `plan_type` (0–3) or `premium` (bool), `learning_mode`, `waf_enabled`, `waf_execution_mode`, `waf_disabled_rules[]`, `waf_log_only_rules[]`, `ddos_sensitivity`, `ddos_execution_mode`, `ddos_challenge_window`, `whitelabel_response_pages`. The two rule lists are arrays of rule-**ID strings**, not integers.
+- `PATCH /api/sites/:site_id/shield` — update. Params (all optional): `learning_mode`, `waf_enabled`, `waf_execution_mode`, `waf_disabled_rules[]`, `waf_log_only_rules[]`, `ddos_sensitivity`, `ddos_execution_mode`, `ddos_challenge_window`, `whitelabel_response_pages`. The two rule lists are arrays of rule-**ID strings**, not integers. The Shield plan follows the site's package and cannot be set here: `plan_type` and `premium` are silently ignored. Turning `whitelabel_response_pages` **on** needs a premium package — on any other package it is silently ignored and the response shows it still off (turning it off is always allowed).
 - `DELETE /api/sites/:site_id/shield` — deactivate (soft: disables WAF + DDoS).
 
 #### Bot detection
@@ -55,7 +55,7 @@ All four writes return **`200`** `{ "category": { … } }` — the affected cate
 #### Custom WAF rules
 - `GET .../shield/waf_custom_rules` — list
 - `POST .../shield/waf_custom_rules` — **premium-only** (`403 shield_premium_required`). **`201`**. `rule_name` and `rule_description` follow the same character rule as rate limits ([below](#rate-limits)). Params: `rule_name`, `rule_description`, and `rule_configuration[action_type]` (1=Block,2=Log,3=Challenge,4=Allow,5=Bypass), `[variable_type]`, `[variable_subselector]`, `[operator_type]`, `[severity_type]` (0=NOTICE,1=WARNING,2=CRITICAL), `[value]`.
-- `PATCH .../shield/waf_custom_rules/:id` — update (not premium-gated).
+- `PATCH .../shield/waf_custom_rules/:id` — update (not premium-gated). `:id` must be digits only (`422` `invalid_input` `invalid_rule_id` otherwise) and must be one of this site's own rules (`404` `{"error":"rule not found","code":"not_found"}` otherwise; if the list cannot be read to check, the write is refused with `502`). The same two checks apply to `DELETE`.
 
   > **Partial updates are unsafe on this route — it silently resets the rule's whole configuration.** `rule_name` is sent only when present, but the `rule_configuration` object is rebuilt and transmitted **unconditionally**, from whatever the request supplied. A `PATCH` sending only `rule_name` therefore also writes `actionType: 0`, `operatorType: 0`, `severityType: 0`, `value: ""`, an empty `variableTypes` object and empty arrays for transformations and chained conditions — wiping the rule's matching logic. `0` isn't even a valid action type (the enum starts at `1`). An omitted `rule_description` is also sent as `""`, which clears the stored description. **Always read the rule first and re-send its complete `rule_configuration` and `rule_description` with every PATCH.** The rate-limits PATCH differs: it omits an unsupplied `rule_name` or `rule_configuration` instead of zeroing it, but it too clears the description when you leave it out.
 - `DELETE .../shield/waf_custom_rules/:id` — **`204`** (destroy role).
@@ -66,20 +66,24 @@ All four writes return **`200`** `{ "category": { … } }` — the affected cate
 - `PATCH .../shield/rate_limits/:id` — update
 - `DELETE .../shield/rate_limits/:id` — **`204`** (destroy role).
 
-**Name validation — rate limits and custom WAF rules.** On **`POST`/`PATCH .../shield/rate_limits` and `POST`/`PATCH .../shield/waf_custom_rules`**, `rule_name` and `rule_description` are checked before the upstream call: they may contain **only ASCII letters, numbers, and spaces** (hyphens, underscores, dots, and non-ASCII are rejected). A bad value returns **`422`** `{"error":"Rule name can only contain letters, numbers, and spaces. Please remove: -","code":"invalid_input"}` — the text names the offending characters, and a bad description produces a `"Description can only contain …"` sentence (both are joined if both fail). These four writes are the only Bunny-Shield writes that map an invalid input to a `422` instead of a `502`.
+On `PATCH` and `DELETE`, `:id` must be digits only (`422` `invalid_input`, detail `invalid_rule_id`) and must be one of this site's own rate limits (`404` `{"error":"rule not found","code":"not_found"}`; if the list cannot be read to check, the write is refused with `502`).
+
+**Name validation — rate limits and custom WAF rules.** On **`POST`/`PATCH .../shield/rate_limits` and `POST`/`PATCH .../shield/waf_custom_rules`**, `rule_name` and `rule_description` are checked before the upstream call: they may contain **only ASCII letters, numbers, and spaces** (hyphens, underscores, dots, and non-ASCII are rejected). A bad value returns **`422`** `{"error":"Rule name can only contain letters, numbers, and spaces. Please remove: -","code":"invalid_input"}` — the text names the offending characters, and a bad description produces a `"Description can only contain …"` sentence (both are joined if both fail). These four writes map a bad name to a `422` instead of a `502`.
 
 > The check does **not** apply to the `name` on `access_lists`. Send a hyphenated or non-ASCII name there and it is forwarded upstream as-is, coming back as an opaque **`502`**. Apply the same character restriction client-side for every named Shield object.
 
 #### Access lists
 - `GET .../shield/access_lists` — list custom lists
 - `GET .../shield/access_lists/enums` — enum values
-- `GET .../shield/access_lists/:id` — view
+- `GET .../shield/access_lists/:id` — view. A list id that is not digits only is refused with `422` `{"error":"invalid_list_id","code":"invalid_input"}`; this applies to view, update and delete.
 - `POST .../shield/access_lists` — **`201`**. Params: `name`, `description`, `type` (Integer), `content` (newline-delimited), `checksum`.
 - `PATCH .../shield/access_lists/:id` — update. **Accepts five params but sends only three.** `name`, `content` and `checksum` are forwarded upstream; **`description` and `type` are silently dropped** — permitted by the endpoint, accepted with a success response, and never written. There is no error and no warning. Neither field can be changed after creation through this route.
 - `DELETE .../shield/access_lists/:id` — **`204`** (destroy role).
 
 #### Events
 - `GET .../shield/events` — event log. Query: `date` (`MM-DD-YYYY`, default today), `continue` (continuation token). Returns `{ "logs", "hasMoreData", "continuationToken", "startToken" }`.
+
+  A `date` that is not a real `MM-DD-YYYY` date, or a `continue` token containing characters outside the base64 alphabet, is not sent upstream and is reported as the same `409` below.
 
   **This route never returns `502`.** It doesn't use the shared upstream-error responder: an upstream fetch that fails is mapped to `409 {"error":"shield_not_active"}`, exactly the same response as "this site has no shield zone". A `409` here is ambiguous — don't read it as proof the zone is missing, and don't treat it as permanent without re-checking `GET /api/sites/:site_id/shield`.
 

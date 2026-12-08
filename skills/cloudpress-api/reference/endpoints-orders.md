@@ -33,7 +33,8 @@
 - `site` appears only when the order provisioned a site, and `subscription` only when
   the order has a backing subscription. Inside `site`, `ssh_data` is **`null`** when the
   site has no SFTP credentials — the key is always emitted, so branch on `null`, not on
-  the key's absence.
+  the key's absence. `ssh_data.password` is present only when the requesting user can edit the
+  site; for anyone else the other three keys are returned and `password` is absent.
 - **`domain`** appears only on domain orders (`POST /api/orders/domain`) and is the block
   a domain-order integrator polls: `{ name, action, registration, provisioning_status }`.
   During the async window — before the registrar call succeeds — `registration` is
@@ -133,7 +134,7 @@ Handle unknown `code` values. **`message` is localized**: it follows the request
 | `site.location` | String | Yes | Location `short_name` (e.g. `pdx`) — the `id` field from `/api/about` |
 | `site.plan` | String | Yes | Product `short_name` (e.g. `basic`) — the `id` field from `/api/about` |
 | `site.term` | String | Yes | `monthly` or `annual` |
-| `callback.url` | String | No | Webhook for async completion |
+| `callback.url` | String | No | Webhook for async completion. Must be an `https` URL on a public host, without embedded credentials; otherwise **`422`** `callback_url_refused` (with a `reason`) and nothing is created |
 | `callback.authorization` | String | No | `Authorization` value sent to the callback |
 
 > `site.return_url` is still accepted but unused (no Stripe redirect flow).
@@ -145,11 +146,11 @@ The user must have billing permission on the workspace; otherwise **`403`** `bil
 | Param | Type | Required | Notes |
 |-------|------|----------|-------|
 | `domains` | Array | No | Domains to register or transfer in the same order; at most 20, no duplicates, at most 5 transfers. Each entry: `name` (required), `action` (`register` default or `transfer`), `authcode`, `nameserver_mode`, `nameservers` (all three as on [`POST /api/orders/domain`](#post-apiordersdomain--register-or-transfer-a-domain)) and `primary` (Boolean; the domain the site and the mailspace use; at most one; default the first entry). |
-| `contact`, `contact_source`, `role_contacts` | Object | Cond. | One contact set for every domain, as on `POST /api/orders/domain` (top level, not per domain). `contact` or `contact_source` is required with `domains`. |
+| `contact`, `contact_source`, `role_contacts` | Object | Cond. | One contact set for every domain, as on `POST /api/orders/domain` (top level, not per domain). `contact` or `contact_source` is required with `domains`. `role_contacts` takes `admin` and `tech`; a `billing` entry is accepted and ignored. |
 | `mailspace` | Object | No | A mailspace on the primary domain; requires `domains`. `package` is a [mailspace](#mailspace) package (default `mail_5`); `domain`, if sent, must be the primary domain. |
 | `promo_code` | String | No | A promotion code. `null` or `""` means none. |
 
-When the site joins an existing subscription, a promotion code is refused and only the default mailspace package can be added: it is added free for the first year after checkout, and the `202` carries a top-level `mailspace` object (`{ "status": "claimed", "package": "<package>" }`, present only in that case). When `domains` were sent with `extra_properties`, the `202` carries `ignored_extra_properties` (`Array<String>`): the keys that do not apply to the domain's TLD and were not sent. `orders[]` lists one order per item, and each order has its own task (and its own [callback](../SKILL.md#async-patterns), if one was given).
+When the site joins an existing subscription, a promotion code is refused. A `mailspace` can still be added with any package: it is an ordinary mailspace line paid in the same checkout and set up right after the site (the default package's first year is free when it qualifies, shown as a `0` line with `free_reason` `mailspace_first_year`). The `202` carries no separate `mailspace` object. When `domains` were sent with `extra_properties`, the `202` carries `ignored_extra_properties` (`Array<String>`): the keys that do not apply to the domain's TLD and were not sent. When `role_contacts` carried a `billing` entry, the `202` carries `ignored_fields` (`["role_contacts.billing"]`); it is absent otherwise. `orders[]` lists one order per item, and each order has its own task (and its own [callback](../SKILL.md#async-patterns), if one was given).
 
 Each part brings the gates and codes of ordering it alone: for `domains`, `401` `user_required`, `503` `feature_disabled`, `403` `trial_account` and the domain, contact and transfer codes of `POST /api/orders/domain`; for `mailspace`, `503` `stalwart_unavailable` and `403` `not_authorized`. An error about one domain adds `domain_index` (its position in `domains`) and `domain`. Contacts created for a refused order are removed. These codes are added:
 
@@ -159,10 +160,11 @@ Each part brings the gates and codes of ordering it alone: for `domains`, `401` 
 | **`400`** | `too_many_domains`, `duplicate_domain`, `invalid_primary_domain`, `too_many_transfers` | the `domains` list breaks one of its limits |
 | **`400`** | `mailspace_requires_domain` / `unknown_product` | `mailspace` sent without `domains` / unknown mailspace `package` |
 | **`422`** | `mailspace_domain_mismatch` | `mailspace.domain` is not the primary domain |
-| **`422`** | `mailspace_not_on_change_cart` | the site joins an existing subscription and the mailspace cannot be added to this order; order it with `POST /api/mailspace` once the domain exists |
+| **`422`** | `mailspace_not_on_change_cart` | the site joins an existing subscription and the mailspace cannot be billed with this order right now; order it with `POST /api/mailspace` once the domain exists |
 | **`422`** | `mailspace_add_failed` | the mailspace could not be added to the order |
 | **`422`** | `promo_code_not_allowed` | promotion codes cannot be used on this order |
 | **`422`** | `promo_code_invalid`, `promo_code_not_eligible` | the promotion code does not exist or does not apply to this order |
+| **`422`** | `promo_code_covers_nothing` | the code's coupon is restricted to products this order does not charge, so it would discount nothing; also returned at payment |
 | **`503`** | `promo_check_unavailable` | the promotion code could not be checked right now; retry |
 
 **Response — always `202 Accepted` (cart envelope):**
@@ -237,11 +239,12 @@ non-Stripe (externally billed) plans.
 | `no_price_for_plan` | the plan has no price for the requested term |
 | `no_default_payment_method` | the billing account is not chargeable off-session (needs a Stripe customer, a saved default payment method, and a complete billing contact). The body also carries a `remediation` string. |
 | `item_add_failed` | validation passed but the cart refused the item |
+| `email_unverified` (**`403`**, not `400`) | the acting user's email address is not verified. A credential with no user (a system or account-bearer key) is not refused |
 
 A workspace billed by bank transfer, and one that pays each invoice itself (manual pay), do not need a saved payment method; it takes a
 different pre-flight whose refusals are in the lane table below. After pre-flight
 passes, a payment that cannot be initiated returns **`422`**
-`{...,"code":"cart_pay_failed"}` (nothing was written; retryable).
+`{...,"code":"cart_pay_failed"}` (nothing was written; retryable). Payment is also re-checked against current prices at this step: see `prices_changed`, `resize_cart_mixed` and `reprice_failed` in the [refusal table](#payment-lanes-and-refusal-codes).
 
 **Order states** — the full set is `pending`, `awaiting_payment`, `processing`,
 `completed`, `failed`, `cancelled`. Typical flow: `pending` → `processing` →
@@ -300,6 +303,7 @@ request can be repeated once the cause is fixed.
 |---|---|---|
 | **`400`** | `billing_details_incomplete` | bank-transfer or manual-pay order: the paying account's billing contact lacks address, city or country |
 | **`403`** | `billing_permission_required` | the user has no billing permission on the workspace (checked before anything is created) or, for a bank-transfer order, cannot manage billing on the paying account |
+| **`403`** | `email_unverified` | the acting user's email address is not verified — verify it, then order again. Applies to every paid endpoint in this file, to site plan changes, and to cPanel and mailspace orders; a credential with no user is not refused |
 | **`409`** | `postpay_busy`, `bank_transfer_busy`, `sepa_checkout_busy` | another order of the same payer is being placed right now — retry in a few seconds |
 | **`409`** | `bank_transfer_in_progress` | an earlier order of the payer never completed; repeating does not help — contact support |
 | **`422`** | `outstanding_balance_exceeded`, `in_flight_limit_exceeded` | the order would take what the payer owes over a limit — pay open invoices; support can raise the limit |
@@ -317,6 +321,10 @@ request can be repeated once the cause is fixed.
 | **`422`** | `postpay_route_changed` | the lane changed while the order was being placed — retry |
 | **`422`** | `bank_transfer_failed` | stopped **after** the invoice was written — **do not repeat** (it would place a second order); contact support |
 | **`422`** | `postpay_plan_incomplete` | nothing was ordered — place the order with fewer items, or contact support |
+| **`422`** | `prices_changed` | a price in the cart moved since it was built; **nothing was charged**. Repeat the request and it pays the new price |
+| **`422`** | `resize_cart_mixed` | a plan-change or mailspace-resize cart also holds other products; nothing was charged |
+| **`422`** | `reprice_failed` | the plan change could not be re-priced; nothing was charged |
+| **`422`** | `promo_code_covers_nothing` | the cart's promotion code would discount nothing; nothing was charged |
 | **`422`** | `postpay_failed`, `postpay_retry` | stopped part way; the order may be completed automatically (a `remediation` saying not to repeat confirms it) — check `GET /api/orders` before any retry |
 
 The four `postpay_pay_open_invoices` / `postpay_contact_support` /
@@ -331,7 +339,7 @@ The limit refusals may add `outstanding_cents`, `limit_cents`, `order_cents` and
 `currency`; which appear depends on the refusal path and on whether the user can manage
 billing on the paying account, so treat each as optional. Other `422` codes this step
 can return include `trial_upgrade_first`, `trial_site_only`, `first_term_credit_blocked`
-and `cart_inactive` — read `errors` for those.
+and `cart_inactive` — read `errors` for those. `cart_pay_failed` stays the generic answer when a payment cannot be initiated for any other reason. On a site plan change (`PATCH /api/sites/:id` with `plan`), a site whose node is in maintenance or offline is refused `409` with `node_maintenance`, `node_offline` or `node_unavailable` instead of `422`.
 
 #### POST /api/orders/quote — price an order
 Takes the same body as `POST /api/orders` (`site` required; `domains`, `contact`, `contact_source`, `role_contacts`, `mailspace` and `promo_code` optional) and returns what the order would cost. Nothing is ordered or charged, and a workspace without a saved payment method can still ask for a price. **OAuth-blocked** (session/API-key only); the user needs billing permission on the workspace. Limit: 30 quotes a minute per workspace.
@@ -346,6 +354,7 @@ Takes the same body as `POST /api/orders` (`site` required; `domains`, `contact`
 
 - `total_cents` is before any account credit; `due_now_cents` is what would be due at checkout after account credit, and `0` when `billing_mode` is `postpay`. `billing_mode` is `pay_now`, `postpay`, or `null` when the lane cannot be decided before the order is placed.
 - `promo` is `null` without a promotion code, otherwise `{ "code", "coupon": { "name", "percent_off", "amount_off", "currency" } }`.
+- A `billing` entry in `role_contacts` is ignored, and the response then carries `ignored_fields` (`["role_contacts.billing"]`); the key is absent otherwise.
 - `lines[].kind` is `wordpress`, `domain` or `mailspace`; `domain` is the hostname or `null`; `action` is `register` or `transfer` for a domain line and `null` otherwise; `amount_cents` is before discount and tax; `free_reason` is `null`, `bundled_domain` or `mailspace_first_year`; `renews` is `{ amount_cents, term, on }` (`on` may be `null`), or `null` when the renewal price is not known. With a promotion code, each line's `discount_cents` and `total_cents` are `null` (the discount applies to the whole order).
 
 **Errors** (nothing is created on any): every validation error of the same body on `POST /api/orders` (for example `unknown_product`, `unsupported_tld`, `domain_unavailable`, `authcode_required`, `incomplete_contact`, `too_many_domains`, `promo_code_invalid`), with `domain_index` and `domain` for an error about one domain; the same gates as ordering (`400` `account_cannot_order`, `401` `user_required`, `403` `trial_account`, `503` `feature_disabled`, `503` `stalwart_unavailable`); `403` `billing_permission_required`; **`422`** `quote_unavailable` (quotes are not available for the workspace's billing plan); **`503`** `quote_unavailable` (the price could not be computed right now; retry); **`429`** `rate_limited`.
@@ -363,7 +372,7 @@ Places a **paid** domain order (register or transfer a TLD registration) through
     "nameservers": ["ns1.example.net", "ns2.example.net"],
     "contact": { "first_name": "Jane", "last_name": "Doe", "country": "US", "email": "jane@example.com", "phone": "+1.2125551234", "organization": "...", "street_address": "...", "post_code": "...", "city": "...", "state": "...", "extra_properties": {} },
     "contact_source": { "registration_id": 4217 },
-    "role_contacts": { "admin": { "source": "same_as_owner" }, "billing": { "source": "existing", "source_registration_id": 4217 }, "tech": { "source": "new", "first_name": "...", "...": "..." } }
+    "role_contacts": { "admin": { "source": "same_as_owner" }, "tech": { "source": "new", "first_name": "...", "...": "..." } }
   },
   "callback": { "url": "https://your-app.com/webhook", "authorization": "Bearer your-secret" }
 }
@@ -378,10 +387,10 @@ Places a **paid** domain order (register or transfer a TLD registration) through
 | `domain.nameservers` | Array of String | Cond. | Required with `custom`, refused with any other mode: 2–4 distinct hostnames, none inside the domain being ordered (that would need glue records). |
 | `domain.contact` | Object | Cond. | Inline registrant — required unless `contact_source` is given. `street_address`, `post_code`, `city`, `country` (ISO-2), `email`, `phone` are required, plus **at least one** of `first_name` / `last_name` (put a single-word name in `last_name`). `phone` in `+CC.NUMBER` form; a national number is converted using `country`. `extra_properties` holds TLD-specific registry fields (see [`GET /api/domains/contact_requirements`](endpoints-domains.md#get-apidomainscontactrequirements--registry-contact-requirements)); keys that do not apply to the TLD are not sent and come back in `ignored_extra_properties`. `phone_confirmed` (Boolean) confirms that a phone number refused with `contact_phone_invalid` is correct; it is also accepted on a `new` role contact. |
 | `domain.contact_source` | Object | Cond. | `{ "registration_id": <integer> }` — reuse an owned registration's contacts instead of `contact`. **Integer, not the GUID — read the warning below.** |
-| `domain.role_contacts` | Object | No | `admin`/`billing`/`tech`; each `{ source: "same_as_owner"\|"existing"\|"new", source_registration_id?, ...contact fields }`. `source_registration_id` is the same integer identifier as `contact_source.registration_id`. |
+| `domain.role_contacts` | Object | No | `admin`/`tech`; each `{ source: "same_as_owner"\|"existing"\|"new", source_registration_id?, ...contact fields }`. `source_registration_id` is the same integer identifier as `contact_source.registration_id`. The registry's billing contact is always the owner: a `billing` entry is accepted but ignored, and the response then carries `ignored_fields` (`["role_contacts.billing"]`). |
 | `callback` | Object | No | Same webhook shape as site orders. |
 
-**Response — always `202 Accepted`**, identical cart envelope to `POST /api/orders` (poll `cart.poll_url` / order `poll_url`). When `extra_properties` were sent, the envelope also carries `ignored_extra_properties` (`Array<String>`): the keys that do not apply to the TLD and were not sent.
+**Response — always `202 Accepted`**, identical cart envelope to `POST /api/orders` (poll `cart.poll_url` / order `poll_url`). When `extra_properties` were sent, the envelope also carries `ignored_extra_properties` (`Array<String>`): the keys that do not apply to the TLD and were not sent. A `billing` entry in `role_contacts` is reported as `ignored_fields` (`["role_contacts.billing"]`), absent otherwise.
 
 > **`contact_source.registration_id` is the domain registration's integer primary key —
 > *not* the `id` the API hands you.** The lookup runs against the account's domain
@@ -394,7 +403,7 @@ Places a **paid** domain order (register or transfer a TLD registration) through
 > The API exposes no lookup that returns the integer key, so this parameter is usable
 > only when you already hold it out of band.
 
-**Errors:** `400` `invalid_action` / `invalid_domain` / `unsupported_tld` / `pricing_unavailable` / `invalid_nameservers` (unknown `nameserver_mode`, `keep` on a register, a bad `custom` list, or `nameservers` without mode `custom`) / `authcode_required` / `invalid_authcode` (the registry refused the transfer's authorization code) / `transfer_prohibited` (the domain cannot be transferred right now, for example while it is locked at the current provider) / `incomplete_contact` / `invalid_contact` / `invalid_contact_source` / `no_default_payment_method` / `account_cannot_order` (`"Account unable to create orders."`); `422` `domain_unavailable` (register only) / `domain_availability_unknown` (register only) / `authcode_check_unavailable` (transfer only: the authorization code could not be checked right now; retry — this says nothing about the code) / `domain_add_failed` / `contact_phone_invalid` / `domain_contact_invalid` / `domain_contact_needs_augmentation` / `cart_pay_failed`; `403` `billing_permission_required`; `503` `feature_disabled`; `403` `trial_account`; `401` `user_required`; plus the [payment-lane refusals](#payment-lanes-and-refusal-codes).
+**Errors:** `400` `invalid_action` / `invalid_domain` / `unsupported_tld` / `pricing_unavailable` / `invalid_nameservers` (unknown `nameserver_mode`, `keep` on a register, a bad `custom` list, or `nameservers` without mode `custom`) / `authcode_required` / `invalid_authcode` (the registry refused the transfer's authorization code) / `transfer_prohibited` (the domain cannot be transferred right now, for example while it is locked at the current provider) / `incomplete_contact` / `invalid_contact` / `invalid_contact_source` / `no_default_payment_method` / `account_cannot_order` (`"Account unable to create orders."`); `422` `domain_unavailable` (register only) / `domain_availability_unknown` (register only) / `authcode_check_unavailable` (transfer only: the authorization code could not be checked right now; retry — this says nothing about the code) / `domain_add_failed` / `contact_phone_invalid` / `domain_contact_invalid` / `domain_contact_needs_augmentation` / `cart_pay_failed`; `403` `billing_permission_required`; `403` `email_unverified`; `503` `feature_disabled`; `403` `trial_account`; `401` `user_required`; plus the [payment-lane refusals](#payment-lanes-and-refusal-codes).
 
 The contact rejections carry extra keys alongside `errors` and `code`:
 
@@ -420,7 +429,7 @@ the attempt are torn down, so a retry starts clean. (An order that stopped part 
 
 Empty body. The user needs billing permission on the workspace (otherwise **`403`** `billing_permission_required`). An order in `pending`, `awaiting_payment` or `processing` whose direct debit
 has not settled yet is refused with **`422`** `{"errors":[...],"code":"payment_processing"}`
-— it cannot be canceled until the debit settles.
+— it cannot be canceled until the debit settles. An order that is no longer `pending` or `awaiting_payment` (completed, processing, failed or canceled), or one with a running task, is refused with **`422`** `order_not_cancellable`.
 
 ---
 
@@ -443,7 +452,7 @@ Requires the mail platform to be configured — otherwise every write returns **
 **Account scoping.** Only `POST` requires an account context: without
 `X-Auth-Account` (or an account-scoped credential) it returns **`400`**
 `{"errors":[...],"code":"account_required"}`. List/show/resize/delete fall back to the
-mailspaces the token's user can reach across their workspaces. **Create, resize and
+mailspaces the token's user can reach across their workspaces, leaving out those of a workspace that has been suspended (such an id answers `404`). **Create, resize and
 delete** require **edit access** on the account being billed — for a create that is the
 account you sent in `X-Auth-Account`, otherwise it is the mailspace's own account. Fail
 it and you get **`403`** `{"errors":["Not Authorized"]}` — note this one carries no
@@ -550,7 +559,7 @@ differently — see `PATCH` below.)
 **Codes:** `400` `account_required` / `invalid_domain` / `unknown_product` /
 `no_default_payment_method` (body also carries a `remediation` string); `422`
 `domain_not_registered` / `mailspace_exists` / `cart_item_rejected` /
-`cart_pay_failed`; `403` `not_authorized` (billing permission); `503`
+`cart_pay_failed`; `403` `not_authorized` (billing permission) / `email_unverified`; `503`
 `stalwart_unavailable`; plus the [payment-lane refusals](#payment-lanes-and-refusal-codes).
 
 `mailspace_exists` also fires for a **soft-deleted** mailspace on that domain: the mail
@@ -575,7 +584,7 @@ declined-charge behavior:
 **Codes:** `400` `unknown_product` / `no_default_payment_method`; `403`
 `mailspace_suspended`; `422` `pending_delete` / `package_unchanged` /
 `not_provisioned` / `resize_unavailable` / `downgrade_blocked` / `cart_item_rejected` /
-`cart_pay_failed`; `403` `not_authorized` (billing permission); `503`
+`cart_pay_failed`; `403` `not_authorized` (billing permission) / `email_unverified`; `503`
 `stalwart_unavailable`; plus the [payment-lane refusals](#payment-lanes-and-refusal-codes)
 — a resize can also answer `422` `postpay_change_refused` (the change cannot be priced
 for a later invoice right now).

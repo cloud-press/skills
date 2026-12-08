@@ -96,7 +96,7 @@ The client follows `authorization_servers` to `GET /.well-known/oauth-authorizat
 | `notifications/*` | acknowledged, no response (202) |
 | anything else | `-32601` Method not found |
 
-**JSON-RPC error codes:** `-32700` parse error, `-32600` invalid request / batch / origin / version / auth, `-32601` method not found, `-32602` invalid params (`Unknown tool`, `insufficient_scope` with `data.required_scope`, missing `request_id`), `-32603` internal error.
+**JSON-RPC error codes:** `-32700` parse error, `-32600` invalid request / batch / origin / version / auth, `-32601` method not found, `-32602` invalid params (`Unknown tool`, `insufficient_scope` with `data.required_scope`, `arguments must be an object` when `arguments` is present but not a JSON object, missing `request_id`), `-32603` internal error.
 
 ### Scopes & tool visibility
 
@@ -104,6 +104,10 @@ Each tool declares a required scope from the same vocabulary as the REST API. `t
 ```json
 { "jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"insufficient_scope","data":{"required_scope":"sites:write"}} }
 ```
+
+### Argument validation
+
+Before a tool runs, its `arguments` are checked against the tool's input schema (the one `tools/list` advertises). A violation comes back as a normal result with `"isError": true` and a text block with **one line per problem** — the field and the rule broken, never the submitted value — and no idempotency key is consumed. The lines read `<field>: is required`, `<field>: unknown argument`, `<field>: does not match pattern <pattern>`, `<field>: must be one of <values>`, `<field>: must be of type <type>`, `<field>: is too short (minimum N)` / `is too long (maximum N)`, `<field>: must be at least N` / `must be at most N`. Unknown arguments are rejected, not ignored. Identifier and date arguments carry strict patterns: a Shield rate-limit rule, custom WAF rule or access-list id is digits only (`^[0-9]{1,19}$`), an edge-rule `guid` is letters, digits and hyphens (up to 64 characters), a Shield events or origin-log `date` is `MM-DD-YYYY`, and the events `continue` token is base64-alphabet characters, up to 2048. The check runs after the scope check and the `request_id` check, and before idempotency.
 
 ### Idempotency (mutation tools)
 
@@ -116,7 +120,7 @@ Keys are retained ~24h (daily cleanup). Each write tool's behavior is advertised
 
 **`idempotentHint:false` is the default, not a declaration.** A tool is reported as
 non-idempotent unless it *opts in* to idempotency, so the absence of the hint carries
-no meaning — what tools actually declare is `idempotent: true`. **Nine** of the 31
+no meaning — what tools actually declare is `idempotent: true`. **Nine** of the 32
 write tools end up non-idempotent, either by declaring `false` outright or by never
 declaring anything:
 
@@ -139,8 +143,8 @@ A successful `tools/call` returns both a text block and structured data — the 
 { "content": [ { "type": "text", "text": "<JSON string>" } ], "structuredContent": { … }, "isError": false }
 ```
 
-**Do not assume a tool's payload matches its REST counterpart.** Only **21 of the 73**
-tools render the shared `/api` templates; the other 52 build their own Hash, and those
+**Do not assume a tool's payload matches its REST counterpart.** Only **21 of the 75**
+tools render the shared `/api` templates; the other 54 build their own Hash, and those
 diverge from REST in shape. Four patterns cover the whole surface:
 
 | Pattern | Tools | Shape |
@@ -161,26 +165,26 @@ hard-code either branch: `activate_shield`, `create_edge_rule`, `create_waf_cust
 `create_rate_limit`, `update_shield`, `update_bot_detection` and `update_access_list`
 return the **upstream object verbatim** when the upstream supplied one, and fall back to
 the `{"status": "accepted", …}` envelope when it did not. Branch on whether `status` is
-present rather than assuming. Two further exceptions: `update_cdn_caching` returns the
-**refreshed caching config** (no `status` key at all), and `create_dns_zone` /
+present rather than assuming. Two further exceptions: `update_cdn_caching` and `update_cdn_settings` return the
+**refreshed config** (no `status` key at all), and `create_dns_zone` /
 `create_dns_record` render the **REST templates** like the reads.
 
-**Business failures are not JSON-RPC errors** — they come back as a normal result with `"isError": true` and a text message. Secret redaction is applied to both emits: `get_site` includes `site.ssh` **only** if the token also holds `sites:write`; `get_order` always strips `site.ssh_data`.
+**Business failures are not JSON-RPC errors** — they come back as a normal result with `"isError": true` and a text message. Secret redaction is applied to both emits: `get_site` includes `site.ssh` **only** if the token also holds `sites:write` **and** the user has edit permission on the site, and even then the SSH `password` is dropped for a user without edit permission; `get_order` always strips `site.ssh_data`.
 
 ### Tool catalog
 
-**73 tools**, all account-scoped (operate on the authorized account). Reads are broad; writes cover DNS CRUD, site rename/restart, site backups (list and create), CDN caching + purge, edge rules, and the full Shield surface (activate/deactivate, WAF settings & managed/custom rules, rate limits, access lists, bot detection, known bots). `*` = required argument. Mutations (✎) require `request_id`. Registrar writes, order/site/cart writes, backup restores and exports, SSO, and the account/user/API-key surface remain REST-only (see the end of this section).
+**75 tools**, all account-scoped (operate on the authorized account). Reads are broad; writes cover DNS CRUD, site rename/restart, site backups (list and create), CDN caching + settings + purge, edge rules, and the full Shield surface (activate/deactivate, WAF settings & managed/custom rules, rate limits, access lists, bot detection, known bots). `*` = required argument. Mutations (✎) require `request_id`. Registrar writes, order/site/cart writes, backup restores and exports, SSO, and the account/user/API-key surface remain REST-only (see the end of this section).
 
 **Sites** (`sites:read` / `sites:write`)
 | Tool | Scope | Args | Notes |
 |---|---|---|---|
 | `list_sites` | `sites:read` | — | active **and pending-delete** sites — a site scheduled for deletion is still listed. Filter on the site's own state if you only want live ones |
-| `get_site` | `sites:read` | `id*` | same scope as `list_sites` — resolves a pending-delete site too (it returns a minimal payload, powered off). SSH creds (`ssh`) only if token also has `sites:write`; the payload also carries `ssh_status` (`"available"`, `"unavailable"` or `"none"`) whatever the token's scopes, so a read-only token can see that credentials exist without receiving them |
-| `rename_site` ✎ | `sites:write` | `id*`, `name*`, `request_id*` | name-only (no plan change); returns `{status:"accepted"}` |
+| `get_site` | `sites:read` | `id*` | refused (`isError: true`, `Site is suspended for non-payment`) while the site is suspended for an unpaid invoice. Same scope as `list_sites` — resolves a pending-delete site too (it returns a minimal payload, powered off). SSH creds (`ssh`) only if token also has `sites:write`, and the `ssh.password` only for a user with edit permission on the site; the payload also carries `ssh_status` (`"available"`, `"unavailable"` or `"none"`) whatever the token's scopes, so a read-only token can see that credentials exist without receiving them |
+| `rename_site` ✎ | `sites:write` | `id*`, `name*`, `request_id*` | name-only (no plan change); returns `{status:"accepted"}`. Refused (`Site is suspended for non-payment`) while the site is suspended for an unpaid invoice |
 | `restart_site` ✎ | `sites:write` | `id*`, `request_id*` | async container restart. Refused (`isError: true`) while the site's server is offline. While the server is under maintenance the restart is still accepted and held until it ends: the acknowledgement then also carries `"deferred": true`, a `message` and a `node_status` object alongside `status` and `site_id` |
 | `list_site_tasks` | `sites:read` | `id*`, `page`, `per_page` | a site's task/activity history, newest first. **Full history, paginated** (50/page, max 100) — unlike `GET /api/sites/:id/tasks`, which returns at most the 100 most recent in one bare array, so counts and totals differ between the two. **The shape differs too**: this tool returns `{"tasks": [ … ]}`, an object wrapping the array, where the REST endpoint returns the bare array — so the tasks are one level deeper than a REST-shaped parser expects. Same `labels` redaction and `performed_by` masking as REST |
 | `list_site_backups` | `sites:read` | `id*` | the site's backups read live, grouped by volume: `{"volumes": {"<volume label>": {"id", "size", "usage", "archives": [{"id", "name", "created"}]}}}`. A volume's `id` is the `volume_id` that `create_site_backup` takes. Differs from `GET /api/sites/:id/backups`: the volumes are wrapped under `volumes`, a volume with no archives still carries `id`/`size`/`usage` with `archives: []` (REST returns `{}` for it), and a failed read is an `isError: true` result (`Could not read the site's backups. Try again later.`) rather than an empty list |
-| `create_site_backup` ✎ | `sites:write` | `id*`, `volume_id*` (integer), `name*` (1–100 chars), `request_id*` | async backup of one volume; returns `{"status":"accepted","site_id","volume_id","name"}` — follow progress with `list_site_tasks`. **Non-idempotent** (a new `request_id` takes another backup). Needs edit rights on the site (`Not authorized` otherwise); an unknown volume is `Volume not found`, and the same node-offline/maintenance refusal as the REST route comes back as an `isError: true` result |
+| `create_site_backup` ✎ | `sites:write` | `id*`, `volume_id*` (integer), `name*` (1–100 chars, no `<` or `>`), `request_id*` | async backup of one volume; returns `{"status":"accepted","site_id","volume_id","name"}` — follow progress with `list_site_tasks`. **Non-idempotent** (a new `request_id` takes another backup). Needs edit rights on the site (`Not authorized` otherwise); an unknown volume is `Volume not found`; a backup already queued or running for the site, or the site's daily backup cap, is an `isError: true` result carrying the same message as the REST `backup_in_progress` / `rate_limited` refusal; and the same node-offline/maintenance refusal as the REST route comes back as an `isError: true` result |
 
 **DNS** (`dns:read` / `dns:write`)
 | Tool | Scope | Args |
@@ -188,13 +192,17 @@ present rather than assuming. Two further exceptions: `update_cdn_caching` retur
 | `list_dns_zones` | `dns:read` | `page`, `per_page` |
 | `get_dns_zone` | `dns:read` | `id*` |
 | `create_dns_zone` ✎ | `dns:write` | `name*`, `request_id*` |
-| `delete_dns_zone` ✎ | `dns:write` | `id*`, `request_id*` |
+| `delete_dns_zone` ✎ | `dns:write` | `id*`, `request_id*` — needs destroy access on the zone's workspace (`Not authorized` otherwise) |
 | `get_dns_metrics` | `dns:read` | `id*`, `date_from`, `date_to` |
 | `list_dns_records` | `dns:read` | `dns_zone_id*`, `page`, `per_page` |
 | `get_dns_record` | `dns:read` | `dns_zone_id*`, `id*` |
-| `create_dns_record` ✎ | `dns:write` | `dns_zone_id*`, `record_type*` (int code: `0`=A, `1`=AAAA, `2`=CNAME, `3`=TXT, `4`=MX, `5`=Redirect, `7`=PullZone, `8`=SRV, `9`=CAA, `11`=Script, `12`=NS, `13`=SVCB, `14`=HTTPS, `15`=TLSA), `value*`, `request_id*`, + `ttl/name/priority/weight/port/flags/record_tag/comment`. `value` for SVCB/HTTPS is `priority target params` (e.g. `1 . alpn="h3,h2"`); for TLSA it is `usage selector matching-type certificate-data` (e.g. `3 1 1 <hex>`) |
+| `create_dns_record` ✎ | `dns:write` | `dns_zone_id*`, `record_type*` (int code: `0`=A, `1`=AAAA, `2`=CNAME, `3`=TXT, `4`=MX, `6`=Flatten, `8`=SRV, `9`=CAA, `12`=NS, `13`=SVCB, `14`=HTTPS, `15`=TLSA; Redirect, PullZone, PTR and Script are refused), `value*`, `request_id*`, + `ttl/name/priority/weight/port/flags/record_tag/comment`. `value` for SVCB/HTTPS is `priority target params` (e.g. `1 . alpn="h3,h2"`); for TLSA it is `usage selector matching-type certificate-data` (e.g. `3 1 1 <hex>`) |
 | `update_dns_record` ✎ | `dns:write` | `dns_zone_id*`, `id*`, `request_id*`, + `ttl/value/priority/weight/port/flags/record_tag/comment` (`value` takes the same SVCB/HTTPS/TLSA forms as `create_dns_record`) |
 | `delete_dns_record` ✎ | `dns:write` | `dns_zone_id*`, `id*`, `request_id*` |
+
+`create_dns_zone` needs edit access on the workspace (`Not Authorized` otherwise), `delete_dns_zone` needs destroy access on it (`Not authorized`), and the three DNS record tools need edit access on the zone (`Not authorized`), and `update_dns_record` / `delete_dns_record` refuse a record that a domain redirect manages (`This record is managed by a redirect. Change or remove it on the Redirects page.`).
+
+Every tool that takes a site `id` (everything on a single site, including `restart_site` and the CDN, Shield, edge rule, backup and task tools) is refused with `Site is suspended for non-payment` while the site is suspended for an unpaid invoice; `list_sites` is not.
 
 **Domains & registration** (`domains:read`)
 | Tool | Args | Notes |
@@ -216,6 +224,7 @@ All registrar **writes** (register/transfer, contact CRUD, hosts) are intentiona
 |---|---|---|---|
 | `get_cdn_status` | `sites:read` | `id*` | pull-zone status overview |
 | `get_cdn_caching` | `sites:read` | `id*` | caching settings (smart cache, expirations, vary toggles, stale-while-*) |
+| `get_cdn_settings` | `sites:read` | `id*` | the same payload as `GET /api/sites/:id/cdn/settings` (see [CDN settings](endpoints-cdn.md#cdn-settings)): blocked countries, regions served, error-page settings and, on packages that include the Optimizer, its tuning. `cdn_not_active` / `cdn_settings_unavailable` as `isError: true` results |
 | `get_cache_status` | `sites:read` | `id*` | cache-layer status (redis/nginx/bunny). Refused (`isError: true`) while the site's server is not online |
 | `get_cdn_metrics` | `sites:read` | `id*`, `period`/`period_start`, `step` | read despite REST POST. **Given neither `period` nor `period_start` it defaults to the 24h preset**, where the REST endpoint `422`s — a deliberate divergence, so a bare call returns data instead of an error. Pass a window explicitly if you need a specific one |
 | `get_cdn_logs` | `sites:read` | `id*`, + CDN log filters (`from/to/period/status/cache_status/country/url_contains/limit/offset/order`) | window ≤ 3 days |
@@ -223,9 +232,10 @@ All registrar **writes** (register/transfer, contact CRUD, hosts) are intentiona
 | `get_origin_logs` | `sites:read` | `id*`, `date` (MM-DD-YYYY) | |
 | `get_resource_metrics` | `sites:read` | `id*`, `kind[]`, `period_start`, `period_end`, `step` | no range → snapshot; range → series |
 | `update_cdn_caching` ✎ | `sites:write` | `id*`, `request_id*`, + any caching fields | **merge** — sends only the keys you pass; returns the refreshed config |
+| `update_cdn_settings` ✎ | `sites:write` | `id*`, `request_id*`, + any of `blocked_countries` (ISO codes; `[]` clears), `geo_zones` (`eu`/`us`/`asia`/`sa`/`af` booleans; at least one stays on), `error_page_whitelabel` (on needs a premium package), `error_page_custom_enabled`, `error_page_custom_code` (HTML, up to 64 KB measured in bytes; scripts, handlers and embeds stripped), and the `optimizer_*` image, width, WebP, minify and prerender fields as on the REST route | **merge** — sends only the keys you pass and returns the refreshed settings; idempotent, not destructive. At least one field is required (`No CDN settings fields provided to update`). Failures are `isError: true` results naming the REST code (`invalid_input`, `optimizer_not_in_plan`, `error_page_whitelabel_not_in_plan`, `cdn_not_active`). Needs edit rights on the site |
 | `purge_cdn_cache` ✎ | `sites:write` | `id*`, `request_id*` | purges the entire pull-zone cache |
 
-**Edge rules** (`sites:read` / `sites:write`, site-scoped, CDN active). System (`CPRESS -`) rules are hidden and cannot be created, relabeled into, updated, deleted, or toggled.
+**Edge rules** (`sites:read` / `sites:write`, site-scoped, CDN active). System (`CPRESS -`) rules are hidden and cannot be created, relabeled into, updated, deleted, or toggled. The six action types the platform does not offer — `15`, `17`, `21`, `22`, `33`, `34` — are refused with `action_not_offered` as in REST (see [Sites / Edge Rules](endpoints-cdn.md#sites--edge-rules)); `guid` must match `^[A-Za-z0-9-]{1,64}$`.
 | Tool | Scope | Args | Notes |
 |---|---|---|---|
 | `list_edge_rules` | `sites:read` | `id*` | returns each rule's Bunny `Guid` + readable labels |
@@ -248,7 +258,7 @@ All registrar **writes** (register/transfer, contact CRUD, hosts) are intentiona
 | `get_shield_metrics` | `sites:read` | `id*`, `view` (`individual`/`overview`) | Shield stats series |
 | `activate_shield` ✎ | `sites:write` | `id*`, `request_id*` | **non-idempotent**; **`shield_not_active`** if there is no pull zone (not `cdn_not_active` — the Shield path never emits that literal) |
 | `deactivate_shield` ✎ | `sites:write` + destroy role | `id*`, `request_id*` | soft (disables WAF + DDoS) |
-| `update_shield` ✎ | `sites:write` | `id*`, `request_id*`, + WAF / sensitivity (paranoia) / protocol / DDoS / `plan_type` / `learning_mode` / `whitelabel_response_pages` fields | **merge** (all fields optional). `waf_realtime_threat_intelligence_enabled` is premium-only (silently dropped otherwise) |
+| `update_shield` ✎ | `sites:write` | `id*`, `request_id*`, + WAF / sensitivity (paranoia) / protocol / DDoS / `learning_mode` / `whitelabel_response_pages` fields | **merge** (all fields optional). There is no plan field — the Shield plan follows the site's package. Turning `whitelabel_response_pages` or `waf_realtime_threat_intelligence_enabled` **on** needs a premium package (silently dropped otherwise); off is always allowed |
 | `update_bot_detection` ✎ | `sites:write` | `id*`, `request_id*`, + `execution_mode` / sensitivity / fingerprint fields | **premium-only** (`shield_not_premium`); merge |
 | `create_waf_custom_rule` ✎ | `sites:write` | `id*`, `request_id*`, `rule_name*`, `action_type*`, `variable_type*`, `operator_type*`, `severity_type*`, `value*`, + `variable_subselector`, `rule_description` | **premium-only**, **non-idempotent**. `rule_name`/`rule_description`: letters, numbers, spaces only |
 | `update_waf_custom_rule` ✎ | `sites:write` | `id*`, `rule_id*`, `request_id*`, `rule_name*`, `action_type*`, `variable_type*`, `operator_type*`, `severity_type*`, `value*`, + `variable_subselector`, `rule_description` | **full replace** — the schema **requires** the whole rule field set, not just the ids. Sending only `id`/`rule_id`/`request_id` is rejected by schema validation before the call runs; read the current rule with `list_waf_custom_rules` and resubmit every field. Not premium-gated. `rule_name`/`rule_description`: letters, numbers, spaces only; omitting `rule_description` clears the stored description |
